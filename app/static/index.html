@@ -1,6 +1,7 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>Prong Trimmer</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Syne:wght@600;700;800&display=swap" rel="stylesheet">
 <style>
 body{font:15px system-ui,sans-serif;margin:0;color:#222;background:#f4f4f6}
 header{padding:12px 20px;background:#111;color:#fff;font-weight:600}
@@ -66,12 +67,201 @@ button:disabled{opacity:.5;cursor:default}
 #preset{margin:0 0 8px;background:#fff;color:#111;border:1px solid #111}
 #dlStep,#dlNurbs{display:none;margin-top:6px;text-align:center;background:#0b5cad;color:#fff;padding:9px;border-radius:6px;text-decoration:none}
 #dlStep{background:#fff;color:#0b5cad;border:1px solid #0b5cad}
-</style></head><body>
-<header>Prong Trimmer</header>
+#shapeBar{display:flex;gap:12px;flex-wrap:wrap;flex-basis:100%;order:7;align-items:center;font-size:13px;color:#444;background:#fff;border-radius:8px;padding:6px 10px}
+#shapeBar label{display:flex;align-items:center;gap:5px;white-space:nowrap}
+#shapeBar input{width:auto;margin:0}
+#shapeBar .grp{display:flex;gap:6px;align-items:center;padding-left:12px;border-left:1px solid #ddd}
+#shapeBar button{padding:5px 12px!important;font-size:13px!important}
+#bar button.on,#shapeBar button.on{background:#ff2d95;color:#fff}
+#lookInfo{flex-basis:100%;font-size:12px;color:#555;line-height:1.5}
+#lookInfo:empty{display:none}
+#lookInfo i{display:inline-block;width:12px;height:10px;margin:0 4px 0 10px;vertical-align:middle;border-radius:2px}
+#parts{flex-basis:100%;order:8;background:#fff;border-radius:8px;padding:8px 12px;font-size:13px;max-height:230px;overflow:auto}
+#parts .prow{display:flex;gap:8px;align-items:center;padding:2px 0;border-bottom:1px solid #f0f0f0}
+#parts .prow .pn{flex:1;cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#parts input[type=color]{width:26px;height:20px;padding:0;border:0;background:none}
+#parts input[type=checkbox]{width:auto;margin:0}
+#parts button{width:auto;margin:0;padding:2px 8px;font-size:12px}
+#parts .ptop{display:flex;gap:8px;align-items:center;margin-bottom:6px;position:sticky;top:0;background:#fff}
+#parts .ptop input[type=text]{flex:1;padding:4px 8px;font-size:13px}
+.mlabel{position:absolute;z-index:4;background:#111;color:#fff;font-size:12px;padding:2px 7px;border-radius:4px;pointer-events:none;transform:translate(-50%,-130%);white-space:nowrap}
+.pane h3{display:flex;align-items:center;gap:10px}
+#srcTog{display:inline-flex;gap:0;font-weight:400}
+#srcTog button{width:auto;margin:0;padding:3px 12px;font-size:12px;background:#fff;color:#111;border:1px solid #111;border-radius:0}
+#srcTog button:first-child{border-radius:6px 0 0 6px}#srcTog button:last-child{border-radius:0 6px 6px 0;border-left:0}
+#srcTog button.on{background:#111;color:#fff}
+/* ---- GlamShot "Gilded Lens" theme (same tokens as glamshot-app/index.css) ---- */
+:root{--navy-900:#050D17;--navy-800:#0B1D33;--navy-700:#122240;--navy-600:#1A3050;--navy-500:#264060;
+  --gold-700:#8A6B3A;--gold-600:#B08D5B;--gold-500:#C5A377;--gold-400:#E5D1B8;--gold-300:#F0E4D0;
+  --ivory-50:#F9F9F7;--ivory-100:#F0EDE6;--ivory-200:#E0D9CE}
+body{font:14px/1.45 'Inter','Helvetica Neue',Arial,sans-serif;color:var(--navy-800);background:var(--ivory-50)}
+header{background:var(--navy-900);color:var(--gold-400);font-family:'Syne','Montserrat',sans-serif;font-weight:700;letter-spacing:.08em;text-transform:uppercase;font-size:15px;padding:14px 24px;border-bottom:1px solid var(--gold-600)}
+form,#shapeBar,#parts,#pickInfo,.pane{background:#fff;border:1px solid var(--ivory-200);border-radius:12px;box-shadow:0 2px 14px rgba(11,29,51,.06)}
+.pane{overflow:hidden}.pane h3{background:var(--ivory-100);border-bottom:1px solid var(--ivory-200);font-family:'Syne',sans-serif;font-size:12px;letter-spacing:.1em;text-transform:uppercase;color:var(--navy-700)}
+label{color:var(--navy-700);letter-spacing:.04em}
+input,select{border:1px solid var(--ivory-200);border-radius:8px;background:#fff;color:var(--navy-800)}
+input:focus,select:focus{outline:2px solid var(--gold-500);outline-offset:0;border-color:var(--gold-500)}
+button{background:var(--navy-800);color:var(--gold-300);border-radius:8px;font-weight:600;transition:background .2s,box-shadow .2s}
+button:hover:not(:disabled){background:var(--navy-600);box-shadow:0 0 14px rgba(197,163,119,.35)}
+#b{background:linear-gradient(135deg,var(--gold-500),var(--gold-600));color:var(--navy-900);font-weight:700;letter-spacing:.05em}
+#b:hover:not(:disabled){background:linear-gradient(135deg,var(--gold-400),var(--gold-500));box-shadow:0 0 20px rgba(197,163,119,.5)}
+#b .spin{border-top-color:var(--navy-900);border-color:rgba(5,13,23,.25)}
+#dl{background:var(--navy-800);color:var(--gold-300)}
+#dlNurbs{background:var(--gold-600)!important;color:#fff!important}
+#dlStep{background:#fff!important;color:var(--gold-700)!important;border:1px solid var(--gold-600)!important}
+#preset,#useRec{background:#fff;color:var(--navy-800);border:1px solid var(--gold-500)}
+#preset:hover:not(:disabled),#useRec:hover:not(:disabled){background:var(--gold-300)}
+#bar button.on,#shapeBar button.on,#identify.on{background:var(--gold-500);color:var(--navy-900)}
+#explode.on{background:var(--gold-600);color:#fff}
+#srcTog button{background:#fff;color:var(--navy-800);border:1px solid var(--gold-600)}
+#srcTog button.on{background:var(--navy-800);color:var(--gold-300);border-color:var(--navy-800)}
+#pickInfo{border-left:4px solid var(--gold-500)}
+#sug,#live{background:var(--gold-300);border:1px solid var(--gold-400);color:var(--navy-800)}
+#ana{border-top:1px solid var(--ivory-200)}#ana td{border-bottom:1px solid var(--ivory-100)}
+#shapeBar b{font-family:'Syne',sans-serif;letter-spacing:.08em;text-transform:uppercase;font-size:12px;color:var(--gold-700)}
+#shapeBar .grp{border-left:1px solid var(--ivory-200)}
+.cv{background:radial-gradient(circle at 50% 38%,#ffffff 0%,var(--ivory-100) 55%,var(--ivory-200) 100%)}
+.cv.dark{background:radial-gradient(circle at 50% 38%,var(--navy-600) 0%,var(--navy-800) 55%,var(--navy-900) 100%)}
+.legend{background:var(--ivory-50);border-top:1px solid var(--ivory-200)}
+.spin{border-color:var(--ivory-200);border-top-color:var(--gold-600)}.bar i{background:var(--gold-600)}
+.loader{background:rgba(249,249,247,.96)}
+.mlabel{background:var(--navy-800);color:var(--gold-300)}
+::-webkit-scrollbar{width:10px}::-webkit-scrollbar-thumb{background:var(--gold-400);border-radius:6px}
+/* ---- layout fix: the toolbars must never squeeze the 3D views ---- */
+#right{overflow-y:auto;overflow-x:hidden;grid-template-rows:auto minmax(440px,1fr);padding-right:2px}
+#views{min-height:440px}
+#bar{gap:6px}
+#bar button,#bar select{padding:5px 10px!important;font-size:13px!important}
+#shapeBar{gap:6px 10px;padding:6px 10px;font-size:12px}
+#shapeBar select,#shapeBar button,#shapeBar input[type=file]{padding:3px 8px!important;font-size:12px!important;border-radius:6px}
+#shapeBar .grp{padding-left:10px}
+#showBar{gap:10px;font-size:12px}
+#showBar button{padding:3px 10px!important;font-size:12px!important}
+#stoneInfo,#stoneCols{font-size:12px}
+#stoneCols select{padding:2px 6px!important;font-size:12px!important}
+#lookInfo{font-size:11px;line-height:1.4}
+#parts{max-height:150px}
+
+/* ================= Premium redesign ================= */
+:root{--r:14px;--sh:0 1px 2px rgba(11,29,51,.04),0 8px 28px rgba(11,29,51,.06)}
+body{background:linear-gradient(180deg,#F4F1EA 0%,var(--ivory-50) 220px);-webkit-font-smoothing:antialiased}
+header{display:flex;align-items:center;gap:14px;padding:0 28px;height:60px;background:linear-gradient(90deg,var(--navy-900),var(--navy-800));border-bottom:1px solid rgba(197,163,119,.35);text-transform:none;letter-spacing:0}
+header .logo{display:flex;align-items:center;gap:10px}
+header .logo b{font-family:'Syne',sans-serif;font-size:19px;font-weight:800;letter-spacing:.14em;text-transform:uppercase;color:var(--gold-400)}
+header .sub{font-size:13px;color:#9fb0c4;padding-left:14px;border-left:1px solid rgba(197,163,119,.35);letter-spacing:.04em}
+header .hdr-r{margin-left:auto;font-size:11px;letter-spacing:.16em;text-transform:uppercase;color:var(--gold-600)}
+main{grid-template-columns:380px minmax(0,1fr);gap:20px;padding:20px 24px;height:calc(100vh - 60px)}
+form,#shapeBar,#parts,#pickInfo,.pane{border:1px solid rgba(224,217,206,.9);border-radius:var(--r);box-shadow:var(--sh)}
+form{padding:6px 20px 0;scrollbar-width:thin;scrollbar-color:var(--gold-400) transparent}
+.sec{display:flex;align-items:center;gap:10px;margin:22px 0 4px;padding-bottom:8px;border-bottom:1px solid var(--ivory-100);font-family:'Syne',sans-serif;font-size:11px;font-weight:700;letter-spacing:.16em;text-transform:uppercase;color:var(--navy-700)}
+.sec:first-child{margin-top:16px}
+.sec i{font-style:normal;display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;border-radius:50%;background:var(--gold-300);color:var(--gold-700);font-size:11px;letter-spacing:0}
+label{margin:12px 0 5px;font-size:12px;font-weight:600;color:#51627a;letter-spacing:.02em}
+input,select{padding:9px 11px;font-size:14px;border-radius:10px;border:1px solid var(--ivory-200);background:#FCFBF9;transition:border-color .15s,box-shadow .15s}
+input:hover,select:hover{border-color:var(--gold-500)}
+input:focus,select:focus{outline:0;border-color:var(--gold-500);box-shadow:0 0 0 3px rgba(197,163,119,.25)}
+form input[type=file]{padding:14px;border:1.5px dashed var(--gold-500);background:var(--gold-300);background:rgba(240,228,208,.35);cursor:pointer;font-size:13px}
+input[type=file]::file-selector-button{border:0;background:var(--navy-800);color:var(--gold-300);padding:7px 14px;border-radius:8px;margin-right:12px;cursor:pointer;font-weight:600}
+input[type=checkbox]{accent-color:var(--gold-600)}
+.opts{gap:7px}.opt{font-size:13px;color:var(--navy-800)}
+#b{position:sticky;bottom:0;z-index:3;margin:18px 0 0;padding:14px;font-size:15px;border-radius:12px;box-shadow:0 -14px 14px -6px #fff,0 8px 22px rgba(176,141,91,.35);text-transform:uppercase;letter-spacing:.1em}
+#dl,#dlNurbs,#dlStep{border-radius:10px;font-size:13px;font-weight:600;padding:11px}
+#msg{background:var(--ivory-50);border:1px solid var(--ivory-100);border-radius:10px;padding:10px 12px;color:#41536b;line-height:1.5}
+#msg:empty{display:none}
+form::after{content:"";display:block;height:20px}
+/* toolbar */
+#bar{gap:10px;align-content:start}
+#bar button{margin:0;background:#fff;color:var(--navy-800);border:1px solid var(--ivory-200);box-shadow:none;font-weight:600;padding:7px 13px!important;border-radius:10px;font-size:13px!important}
+#bar button:hover:not(:disabled){background:var(--gold-300);border-color:var(--gold-500);box-shadow:none}
+#bar button:disabled{opacity:.4}
+#bar button.on,#shapeBar button.on{background:var(--navy-800);color:var(--gold-300);border-color:var(--navy-800)}
+#bar select{border-radius:10px;border:1px solid var(--ivory-200);padding:7px 10px!important}
+.seg{display:inline-flex;align-items:stretch;border:1px solid var(--ivory-200);border-radius:12px;overflow:hidden;background:#fff;box-shadow:var(--sh)}
+.seg button,.seg select{border:0!important;border-radius:0!important;border-right:1px solid var(--ivory-100)!important;background:transparent}
+.seg button:last-child,.seg select:last-child{border-right:0!important}
+#identify,#explode{border-radius:10px}
+#stoneInfo{color:#8493a8}
+#showBar{padding:2px 2px;gap:8px 16px;color:#51627a}
+#showBar .hl{border-left:1px solid var(--ivory-200)}
+#showBar button{background:#fff;color:var(--navy-800);border:1px solid var(--ivory-200)}
+#showBar button.on{background:var(--navy-800);color:var(--gold-300)}
+/* shape check */
+#shapeBar{padding:8px 14px;gap:8px 14px}
+#shapeBar>b{cursor:pointer;display:flex;align-items:center;gap:6px;user-select:none}
+#shapeBar>b::after{content:"▾";font-size:12px;color:var(--gold-600);transition:transform .2s}
+#shapeBar.collapsed>b::after{transform:rotate(-90deg)}
+#shapeBar.collapsed>:not(b){display:none}
+#shapeBar button{background:#fff;color:var(--navy-800);border:1px solid var(--ivory-200);border-radius:8px;padding:4px 11px!important}
+#shapeBar button:hover:not(:disabled){background:var(--gold-300);border-color:var(--gold-500)}
+#shapeBar .grp{border-left:1px solid var(--ivory-200)}
+#lookInfo{background:var(--ivory-50);border-radius:8px;padding:6px 10px;color:#51627a}
+/* viewers */
+.pane{background:#fff}
+.pane h3{display:flex;align-items:center;padding:11px 16px;background:#fff;border-bottom:1px solid var(--ivory-100);font-size:11px;letter-spacing:.16em;color:var(--navy-700)}
+.cv{background:radial-gradient(ellipse at 50% 35%,#fff 0%,#F3F0EA 60%,#E4DED2 100%)}
+.cv.dark{background:radial-gradient(ellipse at 50% 35%,var(--navy-600) 0%,var(--navy-800) 60%,var(--navy-900) 100%)}
+.ph{color:#9aa5b4;font-size:13px;letter-spacing:.03em}
+.legend{background:#fff;border-top:1px solid var(--ivory-100);color:#7b8aa0;font-size:11px;padding:8px 16px}
+#srcTog{margin-left:auto}
+#srcTog button{border-color:var(--ivory-200);background:#fff;color:#51627a;padding:4px 14px;font-size:11px;letter-spacing:.05em;font-weight:600}
+#srcTog button.on{background:var(--navy-800);color:var(--gold-300);border-color:var(--navy-800)}
+#pickInfo{border-left:3px solid var(--gold-500)}
+#ana h4{font-family:'Syne',sans-serif;font-size:11px;letter-spacing:.16em;text-transform:uppercase;color:var(--navy-700)}
+#shapeBar input[type=file]{padding:2px 4px;border:1px solid var(--ivory-200);background:#fff}
+#shapeBar input[type=file]::file-selector-button{padding:3px 10px;margin-right:8px}
+#b:disabled{opacity:.55;box-shadow:none}
+/* ================= Polish pass ================= */
+:root{--ease:cubic-bezier(.22,1,.36,1)}
+*{transition:background-color .18s var(--ease),border-color .18s var(--ease),color .18s var(--ease),box-shadow .18s var(--ease),opacity .18s}
+button{cursor:pointer}button:active:not(:disabled){transform:translateY(1px)}
+/* show-chips */
+#showBar{gap:8px}
+#showBar>label{padding:5px 12px;border:1px solid var(--ivory-200);border-radius:999px;background:#fff;font-size:12px;font-weight:600;color:#6b7b91;cursor:pointer}
+#showBar>label:has(input:checked){background:var(--gold-300);border-color:var(--gold-500);color:var(--navy-800)}
+#showBar>label input{display:none}
+#showBar .hl{border-left:0;margin-left:0;padding-left:0}
+#showBar .hl label{margin:0}
+#showBar{color:#8493a8;font-size:11px;text-transform:uppercase;letter-spacing:.12em}
+#showBar label{text-transform:none;letter-spacing:0}
+/* shape check as a tidy tool strip */
+#shapeBar{background:#fff;padding:10px 14px;gap:10px 16px;align-items:center}
+#shapeBar .grp{background:var(--ivory-50);border:1px solid var(--ivory-100);border-radius:10px;padding:4px 10px}
+#shapeBar>label{background:var(--ivory-50);border:1px solid var(--ivory-100);border-radius:10px;padding:4px 10px}
+#shapeBar input[type=range]{accent-color:var(--gold-600)}
+#secVal{font-size:11px;color:var(--gold-700);font-weight:600;min-width:70px}
+/* stone colours */
+#stoneCols{color:#51627a;gap:10px 14px;font-size:12px}
+#stoneCols select{border-radius:8px}
+/* panes: calmer, nicer empty state */
+.pane{transition:box-shadow .25s}.pane:hover{box-shadow:0 2px 4px rgba(11,29,51,.05),0 14px 40px rgba(11,29,51,.10)}
+.ph{flex-direction:column;gap:14px;font-size:13px;color:#8a97aa}
+.ph::before{content:"";width:64px;height:64px;border-radius:18px;border:1.5px dashed var(--gold-500);background:rgba(240,228,208,.5) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='32' height='32' viewBox='0 0 32 32' fill='none' stroke='%23B08D5B' stroke-width='1.5' stroke-linejoin='round'%3E%3Cpath d='M16 4l10 8-10 16L6 12z'/%3E%3Cpath d='M6 12h20M16 4l-4 8 4 16 4-16z' opacity='.7'/%3E%3C/svg%3E") center/32px no-repeat}
+.legend{display:flex;align-items:center;gap:6px}
+.legend i{margin-left:0}
+/* status / info boxes */
+#sug{border-radius:10px;font-size:12px;line-height:1.55}
+.lg{border-radius:10px;background:var(--ivory-50);border:1px solid var(--ivory-100)}
+#ana{border-top:0;background:var(--ivory-50);border:1px solid var(--ivory-100);border-radius:12px;padding:12px 14px}
+#live{background:#fff;border:1px solid var(--gold-400)}
+/* loader */
+.loader{backdrop-filter:blur(6px);background:rgba(249,249,247,.88)}
+.loader .lt{font-family:'Syne',sans-serif;letter-spacing:.06em;color:var(--navy-800)}
+.bar{background:var(--ivory-100)}.bar i{background:linear-gradient(90deg,var(--gold-500),var(--gold-600))}
+/* scrollbars */
+*{scrollbar-width:thin;scrollbar-color:var(--gold-400) transparent}
+/* focus for keyboard users */
+button:focus-visible{outline:2px solid var(--gold-500);outline-offset:2px}
+/* narrow screens */
+@media(max-width:1250px){main{grid-template-columns:340px minmax(0,1fr)}#shapeBar .grp{padding:4px 8px}}#b:disabled{opacity:1;background:var(--gold-400);color:var(--gold-700);box-shadow:0 -14px 14px -6px #fff}
+#showBar .hl label{padding:5px 12px;border:1px solid var(--ivory-200);border-radius:999px;background:#fff;font-size:12px;font-weight:600;color:#6b7b91}
+#showBar .hl label:has(input:checked){background:var(--gold-300);border-color:var(--gold-500);color:var(--navy-800)}
+#shapeBar.collapsed{padding:9px 14px}
+#shapeBar>b small{font-weight:500;text-transform:none;letter-spacing:0;color:#8493a8;font-size:12px;margin-left:6px}</style></head><body>
+<header><span class="logo"><svg width="26" height="26" viewBox="0 0 32 32" fill="none"><path d="M16 3l9 8-9 18-9-18 9-8z" stroke="#C5A377" stroke-width="1.6" stroke-linejoin="round"/><path d="M7 11h18M16 3l-3.5 8L16 29l3.5-18L16 3z" stroke="#C5A377" stroke-width="1.2" stroke-linejoin="round" opacity=".8"/></svg><b>GlamShot</b></span><span class="sub">Prong Trimmer</span><span class="hdr-r">3D jewellery finishing</span></header>
 <main>
 <form id="f">
-<label>.3dm file</label><input id="file" type="file" name="file" accept=".3dm" required>
-<label>Prong height (mm)</label><input type="number" name="prong_height_mm" value="0.35" min="-2" max="5" step="0.01" required>
+<div class="sec"><i>1</i>Ring file</div><label>.3dm file</label><input id="file" type="file" name="file" accept=".3dm" required>
+<div class="sec"><i>2</i>Trim settings</div><label>Prong height (mm)</label><input type="number" name="prong_height_mm" value="0.35" min="-2" max="5" step="0.01" required>
 <div style="font-size:12px;color:#777;margin:-4px 0 6px">Measured from the table, a negative value keeps the dome below the stone's table (e.g. −0.05).</div>
 <label>Tip roundness (0–1)</label><input type="number" name="tip_roundness" value="0.7" min="0" max="1" step="0.05">
 <label>Measure height from</label>
@@ -80,13 +270,15 @@ button:disabled{opacity:.5;cursor:default}
 <select name="quality"><option value="high" selected>High (finest tips)</option><option value="standard">Standard</option><option value="fast">Fast</option></select>
 <label>Head finish</label>
 <select name="finish"><option value="dome">Domed (flat to the table)</option><option value="flush">Flush with crown (angled)</option></select>
+<div class="sec"><i>3</i>Output</div><label>Save .3dm as</label>
+<select name="rhino_version" title="Older versions also open in newer Rhino. Pick the oldest Rhino that has to open the file."><option value="7" selected>Rhino 7 (opens in 7 and 8)</option><option value="6">Rhino 6 (opens in 6, 7 and 8)</option><option value="5">Rhino 5 (opens in 5 and newer)</option></select>
 <div id="layerH" style="display:none"><label>Per stone group</label>
 <div class="dim" style="font-size:12px;color:#777;margin-bottom:4px">Height in mm (blank = same as above) · stone size in % · what stays fixed when the size changes</div>
 <div id="layerHBox" class="opts"></div></div>
 <input type="hidden" name="layer_heights" id="layerHJson">
 <input type="hidden" name="layer_scales" id="layerSJson">
 <div id="sug" style="display:none;font-size:12px;background:#f3f8ff;border:1px solid #c9dcf5;border-radius:6px;padding:6px 8px;margin:0 0 8px;white-space:pre-line"></div>
-<label>Finishing</label>
+<div class="sec"><i>4</i>Finishing</div>
 <button type="button" id="preset" title="Table, height 0, domed, and every finishing step ticked. Stone sizes are specific to a file and stay as you typed them.">Fill hand-finished preset</button>
 <div class="opts">
 <label class="opt"><input type="checkbox" name="round_beads" value="true"> Dome the beads of micro settings</label>
@@ -116,13 +308,15 @@ button:disabled{opacity:.5;cursor:default}
 </form>
 <div id="right">
 <div id="bar">
+  <div class="seg">
   <button type="button" id="fitAll" disabled>Fit all</button>
   <button type="button" id="prevStone" disabled title="Previous stone (←)">◀</button>
   <button type="button" id="zoomStone" disabled title="Zoom to the current stone">Zoom to stone</button>
   <button type="button" id="nextStone" disabled title="Next stone (→)">▶</button>
   <button type="button" id="viewTop" disabled title="Look straight down onto the table of the current stone (T)">Top</button>
   <button type="button" id="viewSide" disabled title="Look at the current stone from the side, along its girdle (S)">Side</button>
-  <select id="metal" title="Metal colour in the preview"><option value="yellow">Yellow gold</option><option value="white">White gold / silver</option><option value="rose">Rose gold</option></select>
+    </div>
+  <div class="seg" style="padding:0"><select id="metal" title="Metal colour in the preview"><option value="yellow">Yellow gold</option><option value="white">White gold / silver</option><option value="rose">Rose gold</option></select></div>
   <button type="button" id="bgTog" title="Switch the viewer background between light and dark">Dark view</button>
   <button type="button" id="identify" title="Click a part in either view to see what it is">Identify part</button>
   <div id="showBar">Show:
@@ -133,6 +327,26 @@ button:disabled{opacity:.5;cursor:default}
     <span class="hl"><button type="button" id="explode" disabled title="Pull every part apart so each one can be seen, all together in the same view">Separate parts</button>
       <input type="range" id="spread" min="0" max="100" value="60" disabled title="How far the parts are pulled apart" style="width:120px;vertical-align:middle"></span>
   </div>
+  <div id="shapeBar" class="collapsed">
+    <b>Shape check <small>looks · section · measure · compare with reference</small></b>
+    <label>Look <select id="look" title="How the surface is drawn. Curvature and zebra make fillets and dents visible."><option value="polished">Polished metal</option><option value="matte">Matte clay</option><option value="curv">Curvature (fillets)</option><option value="zebra">Zebra stripes</option><option value="dev" disabled>Distance to reference</option></select></label>
+    <label><input type="checkbox" id="ovEdges"> Edges</label>
+    <label><input type="checkbox" id="ovTris"> Triangles</label>
+    <span class="grp"><label><input type="checkbox" id="secOn"> Cross-section</label>
+      <select id="secAxis"><option value="x">X</option><option value="y">Y</option><option value="z" selected>Z</option></select>
+      <input type="range" id="secPos" min="0" max="1" step="0.0005" value="0.5" disabled style="width:130px"><span id="secVal"></span>
+      <label><input type="checkbox" id="secFlip" disabled> flip</label>
+      <button type="button" id="secLook" disabled title="Turn the camera to look straight at the cut">Look at cut</button></span>
+    <span class="grp"><button type="button" id="closeup" title="Click a seam or join: the camera flies in close (the Result switches to the exact NURBS surface)">Close-up</button>
+      <button type="button" id="measure" title="Click points on the model to measure">Measure</button>
+      <select id="measMode"><option value="dist">distance (2 clicks)</option><option value="rad">radius (3 clicks on a curve)</option></select>
+      <button type="button" id="measClear">Clear</button>
+      <button type="button" id="partsBtn">Parts…</button></span>
+    <span class="grp">Reference <input type="file" id="refFile" accept=".3dm" style="font-size:12px;max-width:190px">
+      <button type="button" id="cmpBtn" disabled title="Colours the NURBS result by its distance to the reference file (needs a NURBS result)">Compare</button></span>
+    <div id="lookInfo"></div>
+  </div>
+  <div id="parts" hidden></div>
   <div id="stoneCols"></div>
   <div id="pickInfo" hidden></div>
   <span id="stoneInfo">Load a file to navigate stones</span>
@@ -140,7 +354,7 @@ button:disabled{opacity:.5;cursor:default}
 <div id="views">
   <div class="pane"><h3>Original</h3><div class="cv" id="v1"><div class="ph">Choose a .3dm file to preview it</div></div>
     <div class="legend"><i style="background:#dbe9ff"></i>Gems<i style="background:#e8b84a"></i>Metal (prongs &amp; body)</div></div>
-  <div class="pane"><h3>Result</h3><div class="cv" id="v2"><div class="ph">The trimmed result appears here</div></div>
+  <div class="pane"><h3>Result <span id="srcTog" title="Mesh = what the trim produced; NURBS = the exact surfaces in the NURBS file (shows fillets and blends)"><button type="button" data-src="mesh" class="on">Mesh</button><button type="button" data-src="nurbs" disabled>NURBS</button></span></h3><div class="cv" id="v2"><div class="ph">The trimmed result appears here</div></div>
     <div class="legend"><i style="background:#dbe9ff"></i>Gems<i style="background:#e8b84a"></i>Metal (prongs &amp; body)</div></div>
 </div>
 </div>
@@ -169,8 +383,63 @@ const STONE_TINT = {diamond:0xf4f8ff, sapphire:0x2a4fc4, ruby:0xc8203c, emerald:
 const STONE_NAMES = {file:"From file", diamond:"White diamond", sapphire:"Blue sapphire", ruby:"Red ruby", emerald:"Green emerald"};
 let GEM_STYLE = (() => { try { return JSON.parse(localStorage.getItem("gemStyle")||"{}"); } catch { return {}; } })();
 if (!("Gem 03" in GEM_STYLE)) GEM_STYLE["Gem 03"] = "diamond";     // small pavé stones on "Gem 03" are diamonds
+const SH_VERT = `varying vec3 vN; varying vec3 vP; varying float vDev; attribute float dev;
+#include <clipping_planes_pars_vertex>
+void main(){ vDev = dev; vec4 mvPosition = modelViewMatrix*vec4(position,1.0); vN = normalize(normalMatrix*normal); vP = mvPosition.xyz;
+  gl_Position = projectionMatrix*mvPosition;
+#include <clipping_planes_vertex>
+}`;
+const SH_HEAD = `varying vec3 vN; varying vec3 vP; varying float vDev;
+#include <clipping_planes_pars_fragment>
+`;
+const SH_FRAG = {
+  curv: SH_HEAD + `void main(){
+#include <clipping_planes_fragment>
+  vec3 n = normalize(vN); if(!gl_FrontFacing) n = -n;
+  float c = length(fwidth(vN)) / max(length(fwidth(vP)), 1e-7);          // curvature = 1 / radius (per mm)
+  float t = clamp((log(max(c, 0.01))/2.302585 + 2.0)/2.6, 0.0, 1.0);
+  vec3 col = t < 0.25 ? mix(vec3(0.16,0.25,0.62), vec3(0.1,0.7,0.85), t/0.25)
+           : t < 0.5  ? mix(vec3(0.1,0.7,0.85), vec3(0.2,0.8,0.3), (t-0.25)/0.25)
+           : t < 0.75 ? mix(vec3(0.2,0.8,0.3), vec3(1.0,0.9,0.1), (t-0.5)/0.25)
+                      : mix(vec3(1.0,0.9,0.1), vec3(0.95,0.1,0.1), (t-0.75)/0.25);
+  gl_FragColor = vec4(col*(0.6+0.4*abs(n.z)), 1.0); }`,
+  zebra: SH_HEAD + `void main(){
+#include <clipping_planes_fragment>
+  vec3 n = normalize(vN); if(!gl_FrontFacing) n = -n;
+  vec3 r = reflect(normalize(vP), n);
+  float k = smoothstep(-0.1, 0.1, sin(r.x*20.0 + r.y*7.0 + r.z*3.0));
+  gl_FragColor = vec4(vec3(mix(0.05, 0.96, k)), 1.0); }`,
+  dev: SH_HEAD + `void main(){
+#include <clipping_planes_fragment>
+  vec3 n = normalize(vN); if(!gl_FrontFacing) n = -n;
+  float a = abs(vDev); vec3 col;
+  if (a > 90.0) col = vec3(0.6);
+  else if (a < 0.1) col = vec3(0.16,0.72,0.35);
+  else if (vDev > 0.0) col = mix(vec3(1.0,0.85,0.1), vec3(0.9,0.08,0.08), clamp((a-0.1)/0.4, 0.0, 1.0));
+  else col = mix(vec3(0.2,0.75,1.0), vec3(0.1,0.1,0.8), clamp((a-0.1)/0.4, 0.0, 1.0));
+  gl_FragColor = vec4(col*(0.6+0.4*abs(n.z)), 1.0); }`
+};
+function lookMat(look){
+  const key = "look:" + look + ":" + metal;
+  if (MATS[key]) return MATS[key];
+  const m = look === "matte"
+    ? new THREE.MeshStandardMaterial({color:METALS[metal], metalness:0, roughness:0.85, envMapIntensity:0.5, side:THREE.DoubleSide})
+    : new THREE.ShaderMaterial({vertexShader:SH_VERT, fragmentShader:SH_FRAG[look], side:THREE.DoubleSide, clipping:true});
+  m.polygonOffset = true; m.polygonOffsetFactor = 1; m.polygonOffsetUnits = 1;
+  return MATS[key] = m;
+}
+function partMat(c){
+  const key = "part:" + c;
+  return MATS[key] || (MATS[key] = new THREE.MeshStandardMaterial({color:c, metalness:0.15, roughness:0.55, side:THREE.DoubleSide, polygonOffset:true, polygonOffsetFactor:1, polygonOffsetUnits:1}));
+}
+function matFor(it){
+  if (LOOK === "dev" && !it.geo.attributes.dev) it.geo.setAttribute("dev", new THREE.BufferAttribute(new Float32Array(it.geo.attributes.position.count).fill(99), 1));
+  if (PCOL.has(it.id) && (LOOK === "polished" || LOOK === "matte")) return partMat(PCOL.get(it.id));
+  return mat(it.kind, it.color, it.layer);
+}
 function mat(kind, color, layer){
   const gem = kind==="GEM", style = gem ? (GEM_STYLE[layer]||"file") : "";
+  if (LOOK === "dev" || (!gem && LOOK !== "polished")) return lookMat(LOOK);
   const key = kind + ":" + (gem ? (style==="file" ? color : style) : metal);
   if (!MATS[key]) {
     let c;
@@ -180,7 +449,7 @@ function mat(kind, color, layer){
     MATS[key] = gem
       ? new THREE.MeshPhysicalMaterial({color:c, metalness:0.1, roughness:0.0, envMapIntensity:2.4, clearcoat:1, clearcoatRoughness:0, ior:2.4, specularIntensity:1,
           flatShading:true, transparent:true, opacity:style==="diamond"?0.72:0.9, side:THREE.DoubleSide})
-      : new THREE.MeshStandardMaterial({color:c, metalness:1.0, roughness:0.28, envMapIntensity:1.7, side:THREE.DoubleSide});
+      : new THREE.MeshStandardMaterial({color:c, metalness:1.0, roughness:0.28, envMapIntensity:1.7, side:THREE.DoubleSide, polygonOffset:true, polygonOffsetFactor:1, polygonOffsetUnits:1});
   }
   return MATS[key];
 }
@@ -192,12 +461,13 @@ let RESULT_NEW = null;                         // geometries created for the las
 function buildGeometry(o){
   const geo = new THREE.BufferGeometry();
   geo.setAttribute("position", new THREE.BufferAttribute(decode(o.v,Float32Array),3));
-  geo.setIndex(new THREE.BufferAttribute(decode(o.f,Uint32Array),1));
-  if (o.kind==="GEM") { const n = geo.toNonIndexed(); n.computeVertexNormals(); geo.dispose(); return n; }
+  const faces = decode(o.f,Uint32Array);
+  geo.setIndex(new THREE.BufferAttribute(faces,1));
+  if (o.kind==="GEM") { const n = geo.toNonIndexed(); n.computeVertexNormals(); n.userData.f = faces; geo.dispose(); return n; }
   // metal: smooth shading across curved surfaces, but a clean hard line where two surfaces meet at an edge
   // (plain averaged normals smear the light across every sharp edge and make polished metal look dented)
   if (location.search.includes('nocrease')) { geo.computeVertexNormals(); return geo; }
-  try { const c = toCreasedNormals(geo, 35 * Math.PI / 180); geo.dispose(); return c; }
+  try { const c = toCreasedNormals(geo, 35 * Math.PI / 180); c.userData.f = c.index ? null : faces; geo.dispose(); return c; }
   catch (e) { geo.computeVertexNormals(); return geo; }
 }
 
@@ -237,7 +507,7 @@ function makeView(host){
     const dist = Math.max(cam.position.distanceTo(controls.target), 1e-3);       // clip planes follow the zoom: no cut-away when close
     const nr = Math.max(dist / 300, 0.003), fr = Math.max(dist * 30, (v.radius || 20) * 20);
     if (Math.abs(nr - cam.near) > cam.near * 0.02 || Math.abs(fr - cam.far) > cam.far * 0.02) { cam.near = nr; cam.far = fr; cam.updateProjectionMatrix(); v.dirty = true; }
-    if (moved || v.dirty) { d.position.copy(cam.position); rim.position.copy(controls.target).multiplyScalar(2).sub(cam.position); rim.target.position.copy(controls.target); r.render(scene,cam); v.dirty=false; } })();
+    if (moved || v.dirty) { d.position.copy(cam.position); rim.position.copy(controls.target).multiplyScalar(2).sub(cam.position); rim.target.position.copy(controls.target); r.render(scene,cam); v.dirty=false; if (v.after) v.after(); } })();
   return v;
 }
 
@@ -247,10 +517,11 @@ function show(id, items, frame){
   const v = views[id] || (views[id] = makeView(host));
   if (v.group) v.scene.remove(v.group);
   const g = new THREE.Group();
-  for (const it of items) { const m = new THREE.Mesh(it.geo, mat(it.kind, it.color, it.layer)); m.userData.it = it; g.add(m); }
+  for (const it of items) { const m = new THREE.Mesh(it.geo, matFor(it)); m.userData.it = it; g.add(m); }
   v.scene.add(g); v.group = g; v.dirty = true;
-  for (const m of g.children) m.visible = SHOW[m.userData.it.kind] !== false;
+  for (const m of g.children) m.visible = visibleFor(m.userData.it);
   if (EXPL > 0) applyExplode();
+  refreshOverlays(v); applyClip(v);
   if (frame) {   // fit the whole model in view for this canvas's aspect ratio
     const box = new THREE.Box3().setFromObject(g), c = box.getCenter(new THREE.Vector3());
     const radius = box.getSize(new THREE.Vector3()).length()/2 || 1; v.radius = radius;
@@ -323,6 +594,9 @@ const sig = it => { if (it._sig) return it._sig; it.geo.computeBoundingBox(); co
   return it._sig = [b.min.x,b.min.y,b.min.z,b.max.x,b.max.y,b.max.z].map(q).join(","); };
 const TRIMMAT = new THREE.MeshStandardMaterial({color:0x19b6a4, emissive:0x0a6b60, emissiveIntensity:0.5, metalness:0.4, roughness:0.35, side:THREE.DoubleSide});
 const SHOW = {GEM:true, PRONG:true, STATIC:true};
+let LOOK = "polished", EDGES = false, TRIS = false, TOOL = null, SRC = "mesh", JOB = null, MESH_ITEMS = null, NURBS_ITEMS = null, DEV_STATS = null;
+const HIDDEN = new Set(), PCOL = new Map(); let SOLO = null;
+const visibleFor = it => SHOW[it.kind] !== false && !HIDDEN.has(it.id) && (SOLO == null || it.id === SOLO);
 // ---- separate (exploded) view: every part is pulled apart from its stone, nothing is hidden --------------------------
 let EXPL = 0;                                  // current spread 0..1 (animated)
 function partDir(it){                          // unit direction + weight for this part, relative to its nearest stone
@@ -355,8 +629,8 @@ function animateExplode(to){
 }
 function applyShow(){
   for (const v of Object.values(views)) { if (!v.group) continue;
-    for (const m of v.group.children) m.visible = SHOW[m.userData.it.kind] !== false;
-    v.dirty = true; }
+    for (const m of v.group.children) m.visible = visibleFor(m.userData.it);
+    applyClip(v); v.dirty = true; }
 }
 function highlight(id){
   for (const v of Object.values(views)) { if (!v.group) continue;
@@ -364,7 +638,7 @@ function highlight(id){
     if (id != null) { const h = v.group.children.find(m => m.userData.it.id === id); if (h) key = sig(h.userData.it); }
     for (const m of v.group.children) { const it = m.userData.it;
       m.material = (id != null && (it.id === id || (key && sig(it) === key))) ? HI
-        : (it.trimmed && $("hlTrim").checked && v === views.v2) ? TRIMMAT : mat(it.kind, it.color, it.layer); }
+        : (it.trimmed && $("hlTrim").checked && v === views.v2) ? TRIMMAT : matFor(it); }
     v.dirty = true; }
 }
 const REMOVE = new Set();
@@ -383,9 +657,9 @@ function pick(v, ev){
   const it = hit.object.userData.it; picked = it.id; highlight(it.id);
   const side = v === views.v2 ? "Result" : "Original";
   let state = "";
-  if (it.kind === "PRONG") state = (v === views.v2) ? (it.trimmed ? " · trimmed" : " · not trimmed") : "";
+  if (it.kind === "PRONG" && !it.nurbs) state = (v === views.v2) ? (it.trimmed ? " · trimmed" : " · not trimmed") : "";
   let hts = "";
-  if (it.kind === "PRONG") {
+  if (it.kind === "PRONG" && !it.nurbs) {
     const f = x => (x>=0?"+":"")+x.toFixed(2), o = ANA && ANA.items.find(q => q.i === it.id), r = RES_H[it.id];
     if (v === views.v2 && r) hts = `<br>Height above girdle <b>${f(r.hg0)} → ${f(r.hg1)} mm</b> · above table <b>${f(r.ht0)} → ${f(r.ht1)} mm</b> <span class="dim">(before → after)</span>`;
     else if (o) hts = `<br>Height above girdle <b>${f(o.h_girdle)} mm</b> · above table <b>${f(o.h_table)} mm</b>`;
@@ -394,8 +668,8 @@ function pick(v, ev){
       (ft.lost_contact ? " — contact lost!" : "") + (ft.cuts_into_stone_more ? " — cuts into the stone" : "") +
       ` <span class="dim">(closest ${ft.closest_after_mm.toFixed(2)} mm)</span>`;
   }
-  box.innerHTML = `<b>${KIND_NAME[it.kind]||it.kind}</b>${state} — layer <b>${esc(it.layer||"—")}</b>, name <b>${esc(it.name||"(none)")}</b>, object #${it.id} <span class="dim">(${side} view)</span>${hts}` +
-    (it.kind !== "GEM" ? `<br><a href="#" id="rmPick">${REMOVE.has(it.id) ? "Keep this part" : "Remove this part from the result"}</a> <span class="dim">(applies on the next Trim)</span>` : "");
+  box.innerHTML = `<b>${KIND_NAME[it.kind]||it.kind}</b>${state} — layer <b>${esc(it.layer||"—")}</b>, name <b>${esc(it.name||"(none)")}</b>, object #${it.idx ?? it.id} <span class="dim">(${side}${it.nurbs ? " · NURBS" : ""} view)</span>${hts}` +
+    (it.kind !== "GEM" && !it.nurbs ? `<br><a href="#" id="rmPick">${REMOVE.has(it.id) ? "Keep this part" : "Remove this part from the result"}</a> <span class="dim">(applies on the next Trim)</span>` : "");
   const rm = $("rmPick");
   if (rm) rm.onclick = e => { e.preventDefault(); REMOVE.has(it.id) ? REMOVE.delete(it.id) : REMOVE.add(it.id); syncRemove();
     rm.textContent = REMOVE.has(it.id) ? "Keep this part" : "Remove this part from the result"; };
@@ -405,7 +679,10 @@ function enableIdentify(v){
   if (v._pick) return; v._pick = true; let down = null;
   v.r.domElement.addEventListener("pointerdown", e => { down = [e.clientX, e.clientY]; });
   v.r.domElement.addEventListener("pointerup", e => {
-    if (!identifyOn || !down || Math.hypot(e.clientX-down[0], e.clientY-down[1]) > 4 || !v.group) return;
+    if (!down || Math.hypot(e.clientX-down[0], e.clientY-down[1]) > 4 || !v.group) return;
+    if (TOOL === "measure") return measureClick(v, e);
+    if (TOOL === "closeup") return closeupClick(v, e);
+    if (!identifyOn) return;
     pick(v, e); });
 }
 $("bgTog").onclick = () => { const dark = !$("v1").classList.contains("dark");
@@ -421,6 +698,7 @@ $("viewTop").onclick = () => setView("top");
 $("viewSide").onclick = () => setView("side");
 $("metal").onchange = e => { metal = e.target.value; MATS = {}; highlight(picked); };
 $("identify").onclick = () => {
+  if (!identifyOn && TOOL) setTool(TOOL);
   identifyOn = !identifyOn;
   $("identify").classList.toggle("on", identifyOn);
   for (const v of Object.values(views)) v.r.domElement.style.cursor = identifyOn ? "crosshair" : "";
@@ -659,7 +937,8 @@ file.onchange = async () => {
   cancelAnimationFrame(_anim); EXPL = 0; $("explode").classList.remove("on"); $("explode").textContent = "Separate parts";
   $("dl").style.display="none"; $("b").disabled = true; showAnalysis(null);
   if (views.v2?.group) { views.v2.scene.remove(views.v2.group); views.v2.group=null; views.v2.dirty=true; }
-  for (const o of ORIG.values()) o.geo.dispose();
+  for (const o of ORIG.values()) disposeIt(o);
+  JOB = null; MESH_ITEMS = null; resetNurbs(false);
   ORIG = new Map(); STONES = []; stoneIdx = -1; navState();
   if (!file.files[0]) return;
   msg("Loading preview… the first time a large NURBS file is opened it is converted to meshes (about 30–60 s); the same file opens faster afterwards.");
@@ -707,10 +986,11 @@ $("f").onsubmit = async e => {
     const fresh = [];
     for (const o of j.preview.objects) { const it = {id:o.i, name:o.name, layer:o.layer, kind:o.kind, color:o.color, trimmed:o.kind!=="GEM", geo:buildGeometry(o)}; items.set(o.i, it); fresh.push(it); }
     for (const i of (j.report.removed || [])) items.delete(i);
-    if (RESULT_NEW) RESULT_NEW.forEach(it => it.geo.dispose());
+    if (RESULT_NEW) RESULT_NEW.forEach(disposeIt);
     RESULT_NEW = fresh;
     endLoad();
-    const v2 = show("v2", [...items.values()], false);
+    MESH_ITEMS = [...items.values()]; JOB = j.job; SRC = "mesh"; resetNurbs(!!(j.report.nurbs && !j.report.nurbs.error && j.report.nurbs.brep3dm));
+    const v2 = show("v2", MESH_ITEMS, false);
     syncCameras(views.v1, v2);
     if ($("hlTrim").checked) highlight(picked);
     if (j.report.nurbs && !j.report.nurbs.error) {
@@ -733,6 +1013,10 @@ $("f").onsubmit = async e => {
     if (rep.stones_resized) extra += `Resized ${rep.stones_resized} stone(s).\n`;
     if (rep.removed && rep.removed.length) extra += `Removed ${rep.removed.length} part(s): ${rep.removed.map(i => "#"+i).join(", ")}.\n`;
     if (rep.curves_removed) extra += `Removed ${rep.curves_removed} loose curve(s).\n`;
+    if (rep.rhino_version && rep.rhino_version.version !== 7) {
+      extra += `Saved as a Rhino ${rep.rhino_version.version} file` + (rep.rhino_version.problems.length
+        ? `, but the check after saving found differences: ${rep.rhino_version.problems.join("; ")}.\n` : " (checked after saving: nothing lost).\n");
+    }
     const nb = rep.nurbs;
     if (nb && nb.error) extra += `NURBS file could not be written: ${nb.error}\n`;
     else if (nb) extra += `NURBS file: ${nb.solids} closed polysurface(s)` + (nb.open ? `, ${nb.open} open` : "") + `; ${nb.domed} prong(s) domed, ${nb.flat} cut flat`
@@ -748,4 +1032,273 @@ $("f").onsubmit = async e => {
   } catch(err){ endLoad(); msg("Error: "+err.message); }
   setBusy(false);
 };
+
+// ======================================================================================================================
+// Shape check: looks, overlays, section, close-up, measuring, parts list, NURBS result, reference compare
+// ======================================================================================================================
+function disposeIt(it){ it.geo.dispose(); it._edges?.dispose(); it._wire?.dispose(); }
+const EDGE_MAT = new THREE.LineBasicMaterial({color:0x151515});
+const WIRE_MAT = new THREE.LineBasicMaterial({color:0x303030, transparent:true, opacity:0.55});
+function refreshOverlays(v){
+  if (!v.group) return;
+  let tris = 0; for (const m of v.group.children) tris += m.geometry.attributes.position.count / 3;
+  const wireOk = tris < 700000;
+  for (const m of v.group.children) {
+    for (const c of [...m.children]) if (c.userData.ovl) m.remove(c);
+    const it = m.userData.it;
+    if (EDGES) { it._edges ||= new THREE.EdgesGeometry(it.geo, 28); const l = new THREE.LineSegments(it._edges, EDGE_MAT); l.userData.ovl = true; m.add(l); }
+    if (TRIS && wireOk) { it._wire ||= new THREE.WireframeGeometry(it.geo); const l = new THREE.LineSegments(it._wire, WIRE_MAT); l.userData.ovl = true; m.add(l); }
+  }
+  if (TRIS && !wireOk) lookInfo("Too many triangles to draw them all (" + Math.round(tris/1000) + "k). Hide some parts first (Parts…).");
+  v.dirty = true;
+}
+function allViews(f){ for (const v of Object.values(views)) f(v); }
+$("ovEdges").onchange = e => { EDGES = e.target.checked; allViews(refreshOverlays); };
+$("ovTris").onchange = e => { TRIS = e.target.checked; allViews(refreshOverlays); };
+
+// ---- looks ----------------------------------------------------------------------------------------------------------
+function lookInfo(html){ $("lookInfo").innerHTML = html || ""; }
+const SW = (c, t) => `<i style="background:${c}"></i>${t}`;
+function describeLook(){
+  if (LOOK === "curv") lookInfo("Curvature: " + SW("#2940a0","flat") + SW("#1ab3d9","gentle") + SW("#33cc4d","curved (≈ 10 mm radius)") + SW("#ffe619","tight (≈ 1 mm)") + SW("#f21a1a","very tight (&lt; 0.3 mm)") + " — a fillet shows as a coloured band along the join; a sharp join shows as a thin red line.");
+  else if (LOOK === "zebra") lookInfo("Zebra stripes: stripes flow smoothly over a smooth surface and break or kink where the surface is not smooth (a dent, a sharp join, a fillet that is too small).");
+  else if (LOOK === "dev") lookInfo("Distance to the reference: " + SW("#29b85a","within 0.1 mm") + SW("#ffd91a","0.1–0.5 mm too much metal") + SW("#e61414","more than 0.5 mm too much") + SW("#33bfff","0.1–0.5 mm short") + SW("#1a1acc","more than 0.5 mm short") + SW("#999","no data")
+    + (DEV_STATS ? `<br><b>${DEV_STATS["0.1"]}%</b> of the surface is within 0.1 mm, <b>${DEV_STATS["0.2"]}%</b> within 0.2 mm, <b>${DEV_STATS["0.5"]}%</b> within 0.5 mm of the reference.` : ""));
+  else if (LOOK === "matte") lookInfo("Matte clay: no reflections, so shapes read by shading only.");
+  else lookInfo("");
+}
+$("look").onchange = e => { LOOK = e.target.value; highlight(picked); describeLook(); };
+
+// ---- cross-section --------------------------------------------------------------------------------------------------
+// The slider is a fraction of each model's own extent, so both views are cut at the same relative height even when the
+// result was laid down on Z = 0 and its coordinates differ from the original's.
+function viewBounds(v){
+  const box = new THREE.Box3();
+  if (v.group) for (const m of v.group.children) { m.geometry.computeBoundingBox(); box.union(m.geometry.boundingBox); }
+  return box;
+}
+function secAxisIdx(){ return "xyz".indexOf($("secAxis").value); }
+function secPosVal(v){
+  const b = viewBounds(v), i = secAxisIdx(); if (b.isEmpty()) return 0;
+  const lo = b.min.getComponent(i), hi = b.max.getComponent(i);
+  return lo + (hi - lo) * $("secPos").value;
+}
+function applyClip(v){
+  const on = $("secOn").checked, i = secAxisIdx(), flip = $("secFlip").checked, pos = secPosVal(v);
+  v.clip ||= new THREE.Plane();
+  const n = new THREE.Vector3(); n.setComponent(i, flip ? 1 : -1);
+  v.clip.normal.copy(n); v.clip.constant = flip ? -pos : pos;
+  v.r.clippingPlanes = on ? [v.clip] : [];
+  rebuildCut(v); v.dirty = true;
+}
+function applySection(){
+  const on = $("secOn").checked;
+  for (const id of ["secPos","secFlip","secLook"]) $(id).disabled = !on;
+  const v0 = views.v1 || views.v2;
+  $("secVal").textContent = on && v0 ? $("secAxis").value.toUpperCase() + " = " + secPosVal(v0).toFixed(2) + " mm" : "";
+  allViews(applyClip);
+}
+let _cutRaf = 0;
+function applySectionSoon(){ cancelAnimationFrame(_cutRaf); _cutRaf = requestAnimationFrame(applySection); }
+function rebuildCut(v){
+  if (v.cut) { v.scene.remove(v.cut); v.cut.geometry.dispose(); v.cut = null; }
+  if (!$("secOn").checked || !v.group) return;
+  const i = secAxisIdx(), flip = $("secFlip").checked, pos = secPosVal(v) + (flip ? 0.004 : -0.004);
+  const out = [];
+  const j = (i+1)%3, k = (i+2)%3;
+  const pt = (p, q, dp, dq, off) => { const t = dp/(dp-dq), r = [0,0,0]; r[i] = pos; r[j] = p[0]+(q[0]-p[0])*t + off[j]; r[k] = p[1]+(q[1]-p[1])*t + off[k]; return r; };
+  for (const m of v.group.children) {
+    if (!m.visible) continue;
+    const P = m.geometry.attributes.position, idx = m.geometry.index, off = m.position.toArray(), nT = idx ? idx.count/3 : P.count/3;
+    const d = new Float32Array(P.count), A = P.array;
+    for (let q = 0; q < P.count; q++) d[q] = A[q*3+i] + off[i] - pos;
+    for (let t = 0; t < nT; t++) {
+      const i0 = idx ? idx.array[t*3] : t*3, i1 = idx ? idx.array[t*3+1] : t*3+1, i2 = idx ? idx.array[t*3+2] : t*3+2;
+      const d0 = d[i0], d1 = d[i1], d2 = d[i2];
+      if ((d0 > 0) === (d1 > 0) && (d1 > 0) === (d2 > 0)) continue;
+      const pts = [];
+      for (const [x, y, dx, dy] of [[i0,i1,d0,d1],[i1,i2,d1,d2],[i2,i0,d2,d0]]) {
+        if ((dx > 0) !== (dy > 0)) pts.push(pt([A[x*3+j], A[x*3+k]], [A[y*3+j], A[y*3+k]], dx, dy, off));
+      }
+      if (pts.length === 2) out.push(...pts[0], ...pts[1]);
+    }
+  }
+  const g = new THREE.BufferGeometry(); g.setAttribute("position", new THREE.Float32BufferAttribute(out, 3));
+  v.cut = new THREE.LineSegments(g, new THREE.LineBasicMaterial({color:0xff2d95, depthTest:false}));
+  v.cut.renderOrder = 10; v.scene.add(v.cut);
+}
+$("secOn").onchange = () => { $("secPos").value = 0.5; applySection(); };
+$("secAxis").onchange = () => { $("secPos").value = 0.5; applySection(); };
+$("secPos").oninput = applySectionSoon;
+$("secFlip").onchange = applySection;
+$("secLook").onclick = () => {
+  const v = views.v1 || views.v2; if (!v) return;
+  const i = secAxisIdx(), dir = new THREE.Vector3(); dir.setComponent(i, $("secFlip").checked ? -1 : 1);
+  const o = (i + 1) % 3; dir.setComponent(o, -0.0005);
+  const t = v.controls.target.clone(); t.setComponent(i, secPosVal(v));
+  const dist = Math.max(v.cam.position.distanceTo(v.controls.target), 3);
+  flyTo(v, t, dist, dir);
+};
+
+// ---- tools: close-up and measuring ---------------------------------------------------------------------------------
+function setTool(t){
+  TOOL = TOOL === t ? null : t;
+  if (TOOL) { identifyOn = false; $("identify").classList.remove("on"); highlight(null); $("pickInfo").hidden = true; }
+  $("closeup").classList.toggle("on", TOOL === "closeup");
+  $("measure").classList.toggle("on", TOOL === "measure");
+  allViews(v => v.r.domElement.style.cursor = TOOL ? "crosshair" : (identifyOn ? "crosshair" : ""));
+  if (TOOL === "closeup") lookInfo("Close-up: click a seam or join in either view; the camera flies in. In the Result the exact NURBS surface is shown (if it was made).");
+  else if (TOOL === "measure") lookInfo("Measure: click points on the model. Distance = 2 clicks; radius = 3 clicks along a curved edge or fillet (a circle through them is drawn).");
+  else describeLook();
+}
+$("closeup").onclick = () => setTool("closeup");
+$("measure").onclick = () => setTool("measure");
+function hitAt(v, ev){
+  const rc = new THREE.Raycaster(), r = v.r.domElement.getBoundingClientRect();
+  rc.setFromCamera(new THREE.Vector2(((ev.clientX-r.left)/r.width)*2-1, -((ev.clientY-r.top)/r.height)*2+1), v.cam);
+  return rc.intersectObjects(v.group.children.filter(m => m.visible), false)[0] || null;
+}
+let _fly = 0;
+function flyTo(v, p, dist, dirIn){
+  cancelAnimationFrame(_fly);
+  const t0p = v.controls.target.clone(), c0 = v.cam.position.clone();
+  const dir = dirIn ? dirIn.clone().normalize() : c0.clone().sub(t0p).normalize();
+  const c1 = p.clone().addScaledVector(dir, dist), T = performance.now();
+  (function step(now){
+    const k = Math.min(1, (now - T)/700), e = k*k*(3-2*k);
+    v.controls.target.lerpVectors(t0p, p, e); v.cam.position.lerpVectors(c0, c1, e); v.controls.update(); v.dirty = true;
+    if (k < 1) _fly = requestAnimationFrame(step); })(T);
+}
+async function closeupClick(v, ev){
+  const h = hitAt(v, ev); if (!h) return;
+  if (v === views.v2 && SRC === "mesh" && !$("srcTog").querySelector('[data-src="nurbs"]').disabled) await setSource("nurbs");
+  flyTo(v, h.point.clone(), Math.max(1.2, (v.radius || 20) * 0.05));
+}
+function clearMeasure(v){
+  if (!v || !v.meas) return;
+  v.scene.remove(v.meas.group); v.meas.group.traverse(o => { o.geometry?.dispose(); });
+  v.meas.items.forEach(i => i.el.remove()); v.meas = null; v.after = null; v.dirty = true;
+}
+$("measClear").onclick = () => allViews(clearMeasure);
+function measureClick(v, ev){
+  const h = hitAt(v, ev); if (!h) return;
+  const need = $("measMode").value === "rad" ? 3 : 2;
+  if (!v.meas) { v.meas = {group: new THREE.Group(), items: [], cur: []}; v.scene.add(v.meas.group); v.host.style.position = "relative";
+    v.after = () => labels(v); }
+  const M = v.meas, p = h.point.clone();
+  if (M.cur.length >= need) M.cur = [];
+  M.cur.push(p);
+  const dot = new THREE.Points(new THREE.BufferGeometry().setFromPoints([p]), new THREE.PointsMaterial({color:0xff2d95, size:9, sizeAttenuation:false, depthTest:false}));
+  dot.renderOrder = 11; M.group.add(dot);
+  if (M.cur.length === need) {
+    const lm = new THREE.LineBasicMaterial({color:0xff2d95, depthTest:false});
+    let text, anchor;
+    if (need === 2) {
+      const [a, b] = M.cur; text = a.distanceTo(b).toFixed(3) + " mm"; anchor = a.clone().add(b).multiplyScalar(0.5);
+      const l = new THREE.Line(new THREE.BufferGeometry().setFromPoints([a, b]), lm); l.renderOrder = 11; M.group.add(l);
+    } else {
+      const [A, B, C] = M.cur, u = B.clone().sub(A), w = C.clone().sub(A), n = u.clone().cross(w), nn = n.lengthSq();
+      if (nn < 1e-12) { text = "straight (no radius)"; anchor = B.clone(); }
+      else {
+        const ctr = A.clone().add(w.clone().cross(n).multiplyScalar(u.lengthSq()).add(n.clone().cross(u).multiplyScalar(w.lengthSq())).divideScalar(2*nn));
+        const R = ctr.distanceTo(A); text = "R = " + R.toFixed(3) + " mm  (Ø " + (2*R).toFixed(3) + ")"; anchor = B.clone();
+        const e1 = A.clone().sub(ctr).normalize(), e2 = n.clone().normalize().cross(e1), pts = [];
+        for (let q = 0; q <= 96; q++) { const t = q/96*Math.PI*2; pts.push(ctr.clone().addScaledVector(e1, Math.cos(t)*R).addScaledVector(e2, Math.sin(t)*R)); }
+        const l = new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), lm); l.renderOrder = 11; M.group.add(l);
+      }
+    }
+    const el = document.createElement("div"); el.className = "mlabel"; el.textContent = text; v.host.appendChild(el);
+    M.items.push({el, anchor});
+  }
+  v.dirty = true; labels(v);
+}
+function labels(v){
+  if (!v.meas) return;
+  const w = v.host.clientWidth, hh = v.host.clientHeight;
+  for (const it of v.meas.items) { const q = it.anchor.clone().project(v.cam);
+    it.el.style.display = q.z < 1 ? "" : "none"; it.el.style.left = ((q.x+1)/2*w) + "px"; it.el.style.top = ((1-q.y)/2*hh) + "px"; }
+}
+
+// ---- parts list -----------------------------------------------------------------------------------------------------
+const PALETTE = [0xe6194b,0x3cb44b,0xffe119,0x4363d8,0xf58231,0x911eb4,0x42d4f4,0xf032e6,0xbfef45,0xfabed4,0x469990,0xdcbeff,0x9a6324,0x800000,0xaaffc3,0x808000];
+const hex = n => "#" + n.toString(16).padStart(6, "0");
+function partItems(){ const v = views.v2?.group ? views.v2 : views.v1; return v?.group ? v.group.children.map(m => m.userData.it) : []; }
+function renderParts(){
+  const box = $("parts"); if (box.hidden) return;
+  const items = partItems(), f = ($("pfilter")?.value || "").toLowerCase();
+  const rows = items.filter(it => !f || (it.name + " " + it.layer + " #" + (it.idx ?? it.id) + " " + it.kind).toLowerCase().includes(f)).slice(0, 400);
+  box.innerHTML = `<div class="ptop"><b>Parts (${items.length})</b><input type="text" id="pfilter" placeholder="filter by name, layer or #" value="${esc(f)}">
+    <button type="button" id="pAll">Show all</button><button type="button" id="pCol">Colour each part</button><button type="button" id="pReset">Reset colours</button></div>` +
+    rows.map(it => `<div class="prow" data-id="${it.id}"><input type="checkbox" class="pv" ${HIDDEN.has(it.id) ? "" : "checked"} title="show / hide">
+      <input type="color" class="pc" value="${hex(PCOL.get(it.id) ?? (it.kind === "GEM" ? 0x9fd8ee : METALS[metal]))}" title="colour this part">
+      <span class="pn" title="click to highlight">${esc(KIND_NAME[it.kind] || it.kind)} · ${esc(it.layer || "—")} · ${esc(it.name || "(no name)")} <span class="dim">#${it.idx ?? it.id}</span></span>
+      <button type="button" class="ps">${SOLO === it.id ? "show all" : "only"}</button></div>`).join("");
+  $("pfilter").oninput = renderParts;
+  $("pAll").onclick = () => { HIDDEN.clear(); SOLO = null; applyShow(); renderParts(); };
+  $("pCol").onclick = () => { items.forEach((it, n) => PCOL.set(it.id, PALETTE[n % PALETTE.length])); highlight(picked); renderParts(); };
+  $("pReset").onclick = () => { PCOL.clear(); highlight(picked); renderParts(); };
+  for (const row of box.querySelectorAll(".prow")) { const id = +row.dataset.id;
+    row.querySelector(".pv").onchange = e => { e.target.checked ? HIDDEN.delete(id) : HIDDEN.add(id); applyShow(); };
+    row.querySelector(".pc").oninput = e => { PCOL.set(id, parseInt(e.target.value.slice(1), 16)); highlight(picked); };
+    row.querySelector(".pn").onclick = () => { picked = id; highlight(id); };
+    row.querySelector(".ps").onclick = () => { SOLO = SOLO === id ? null : id; applyShow(); renderParts(); }; }
+}
+$("partsBtn").onclick = () => { $("parts").hidden = !$("parts").hidden; $("partsBtn").classList.toggle("on", !$("parts").hidden); renderParts(); };
+
+// ---- Result source: mesh or NURBS ----------------------------------------------------------------------------------
+function resetNurbs(canNurbs){
+  if (NURBS_ITEMS) NURBS_ITEMS.forEach(disposeIt);
+  NURBS_ITEMS = null; DEV_STATS = null;
+  SRC = "mesh"; HIDDEN.clear(); SOLO = null; PCOL.clear();
+  for (const b of $("srcTog").querySelectorAll("button")) b.classList.toggle("on", b.dataset.src === "mesh");
+  $("srcTog").querySelector('[data-src="nurbs"]').disabled = !canNurbs;
+  $("cmpBtn").disabled = !canNurbs;
+  $("look").querySelector('[value="dev"]').disabled = true;
+  if (LOOK === "dev") { LOOK = "polished"; $("look").value = "polished"; MATS = {}; describeLook(); }
+  clearMeasure(views.v2); renderParts();
+}
+async function setSource(s){
+  if (!JOB || s === SRC) return;
+  if (s === "nurbs" && !NURBS_ITEMS) {
+    startLoad("v2", "Meshing the NURBS result…", "Cutting the exact surfaces into fine triangles so fillets are visible. A few seconds.");
+    try {
+      const r = await fetch("/api/preview-nurbs/" + JOB), j = await r.json(); if (!r.ok) throw new Error(j.detail || r.status);
+      NURBS_ITEMS = j.objects.map(o => ({id:100000 + o.i, idx:o.i, nurbs:true, name:o.name, layer:o.layer, kind:o.kind, color:o.color, geo:buildGeometry(o)}));
+    } catch (e) { endLoad(); msg("Could not load the NURBS result: " + e.message); return; }
+    endLoad();
+  }
+  SRC = s; HIDDEN.clear(); SOLO = null; clearMeasure(views.v2);
+  for (const b of $("srcTog").querySelectorAll("button")) b.classList.toggle("on", b.dataset.src === s);
+  show("v2", s === "nurbs" ? NURBS_ITEMS : MESH_ITEMS, false);
+  highlight(picked); renderParts();
+}
+$("srcTog").onclick = e => { const b = e.target.closest("button"); if (b && !b.disabled) setSource(b.dataset.src); };
+
+// ---- compare with a reference ---------------------------------------------------------------------------------------
+function setDev(geo, b64){
+  const n = geo.attributes.position.count, out = new Float32Array(n).fill(99);
+  if (b64) { const d = decode(b64, Float32Array), f = geo.userData.f; for (let k = 0; k < n; k++) out[k] = d[f ? f[k] : k]; }
+  geo.setAttribute("dev", new THREE.BufferAttribute(out, 1));
+}
+$("cmpBtn").onclick = async () => {
+  const f = $("refFile").files[0];
+  if (!f) { lookInfo("Choose the reference .3dm (for example the hand-finished ring) first."); return; }
+  if (!JOB) return;
+  $("cmpBtn").disabled = true;
+  await setSource("nurbs");
+  if (SRC !== "nurbs") { $("cmpBtn").disabled = false; return; }
+  startLoad("v2", "Uploading reference…", f.name);
+  try {
+    const fd = new FormData(); fd.append("reference", f);
+    const r = await post("/api/compare/" + JOB, fd, pct => { pct < 100 ? setLoad("Uploading reference…", f.name, pct) : setLoad("Comparing…", "Aligning the two models, then measuring every point. About 20–60 s."); });
+    if (!r.ok) throw new Error(r.json.detail || r.status);
+    for (const it of NURBS_ITEMS) setDev(it.geo, r.json.dev[it.idx]);
+    DEV_STATS = r.json.within_pct;
+    $("look").querySelector('[value="dev"]').disabled = false;
+    LOOK = "dev"; $("look").value = "dev"; highlight(picked); describeLook();
+  } catch (e) { lookInfo("Compare failed: " + esc(e.message)); }
+  endLoad(); $("cmpBtn").disabled = false;
+};
+
+$("shapeBar").querySelector("b").onclick = () => $("shapeBar").classList.toggle("collapsed");
 </script></body></html>
