@@ -1,0 +1,344 @@
+"""Read a .3dm, extract meshes (in mm) and classify objects into GEMS / PRONGS / STATIC."""
+from __future__ import annotations
+from dataclasses import dataclass, field
+import hashlib
+import os
+import re
+import numpy as np
+import rhino3dm
+import trimesh
+
+GEM_KW = ("gem", "diamond", "stone", "round", "princess", "oval", "emerald", "pear",
+          "marquise", "baguette", "brilliant", "cut")
+PRONG_KW = ("prong", "claw", "bead", "setting", "head", "tab")
+NOT_GEM_KW = ("metal", "shank", "band", "ring", "bezel", "prong", "claw", "gold", "silver", "platinum")
+NOT_PRONG_KW = ("bezel", "shank", "band", "gem", "diamond", "stone")
+
+_MM_PER_UNIT = {
+    "Millimeters": 1.0, "Centimeters": 10.0, "Meters": 1000.0, "Inches": 25.4,
+    "Feet": 304.8, "Microns": 0.001,
+}
+
+
+def mm_per_unit(model: rhino3dm.File3dm) -> float:
+    return _MM_PER_UNIT.get(model.Settings.ModelUnitSystem.name, 1.0)
+
+
+_CACHE: dict = {}            # file sha1 -> {object id str: (mesh|None, native)}; avoids re-tessellating
+_CACHE_MAX = 1
+TESS_DEFLECTION_MM = 0.01    # chord error for tessellated NURBS
+
+
+@dataclass
+class Part:
+    index: int                      # position in model.Objects
+    obj_id: object
+    name: str
+    layer: str
+    mesh: trimesh.Trimesh | None    # in mm, or None if no mesh could be obtained
+    kind: str = "STATIC"            # GEM | PRONG | STATIC
+    is_mesh_native: bool = False
+    color: int | None = None        # display colour from the file (0xRRGGBB)
+
+
+def _rh_mesh_to_trimesh(m, scale) -> trimesh.Trimesh | None:
+    nv, nf = len(m.Vertices), m.Faces.Count
+    if nv == 0 or nf == 0:
+        return None
+    v = np.array([[p.X, p.Y, p.Z] for p in (m.Vertices[i] for i in range(nv))], float) * scale
+    tris = []
+    for i in range(nf):
+        f = m.Faces[i]
+        a, b, c, d = f
+        tris.append((a, b, c))
+        if d != c:
+            tris.append((a, c, d))
+    return trimesh.Trimesh(v, np.array(tris), process=False)
+
+
+def geometry_to_mesh(geom, scale) -> tuple[trimesh.Trimesh | None, bool]:
+    """Return (mesh in mm, native_mesh_flag). Uses cached render meshes for Breps/Extrusions."""
+    if isinstance(geom, rhino3dm.Mesh):
+        return _rh_mesh_to_trimesh(geom, scale), True
+    if isinstance(geom, rhino3dm.Extrusion):
+        geom = geom.ToBrep(True)
+    if isinstance(geom, rhino3dm.Brep):
+        parts = []
+        for i in range(len(geom.Faces)):
+            for mt in (rhino3dm.MeshType.Render, rhino3dm.MeshType.Any):
+                try:
+                    fm = geom.Faces[i].GetMesh(mt)
+                except Exception:
+                    fm = None
+                if fm is not None and len(fm.Vertices):
+                    t = _rh_mesh_to_trimesh(fm, scale)
+                    if t is not None:
+                        parts.append(t)
+                    break
+        if parts:
+            m = trimesh.util.concatenate(parts)
+            m.merge_vertices(merge_tex=True, merge_norm=True)
+            return m, False
+        # No cached render meshes ("Save Small" file): tessellate the NURBS ourselves with OpenCascade.
+        try:
+            from . import tessellate
+            t = tessellate.tessellate(geom, TESS_DEFLECTION_MM / scale)
+            if t is not None:
+                t.vertices *= scale
+                return t, False
+        except Exception:
+            pass
+    return None, False
+
+
+def _layer_name(model, attrs) -> str:
+    try:
+        return model.Layers[attrs.LayerIndex].Name or ""
+    except Exception:
+        return ""
+
+
+def _color(model, a) -> int | None:
+    """Colour Rhino would show: object colour, layer colour or render-material diffuse, per the object's sources."""
+    try:
+        layer = model.Layers[a.LayerIndex]
+        src = int(a.ColorSource)
+        rgb = tuple(layer.Color)
+        if src == 1:
+            rgb = tuple(a.ObjectColor)
+        elif src == 2 and a.MaterialIndex >= 0:
+            d = tuple(model.Materials[a.MaterialIndex].DiffuseColor)
+            if d[:3] != (255, 255, 255):
+                rgb = d
+        return (rgb[0] << 16) | (rgb[1] << 8) | rgb[2]
+    except Exception:
+        return None
+
+
+def _has(text: str, kws) -> bool:
+    t = text.lower()
+    return any(re.search(k, t) for k in kws)
+
+
+def _looks_like_gem(mesh: trimesh.Trimesh) -> bool:
+    """Heuristic: closed, small, compact, with a dominant flat facet (table)."""
+    if mesh is None or not mesh.is_watertight:
+        return False
+    ext = mesh.extents
+    if ext.max() > 25 or ext.min() < 0.3:
+        return False
+    c = mesh.centroid
+    _, _, vt = np.linalg.svd(mesh.vertices - c, full_matrices=False)
+    axis = vt[2]
+    cos = np.abs(mesh.face_normals @ axis)
+    flat = cos > 0.995
+    return mesh.area_faces[flat].sum() / mesh.area > 0.08 and mesh.extents.max() / mesh.extents.min() < 3.5
+
+
+def _xform_matrix(xf, scale) -> np.ndarray:
+    M = np.array(xf.ToFloatArray(True), float).reshape(4, 4)
+    M[:3, 3] *= scale                      # meshes are in mm, translation is in model units
+    return M
+
+
+def _instance_mesh(model, ref, scale, cache, depth=0):
+    """Mesh of a block instance: its definition's objects, placed with the instance transform."""
+    idef = model.InstanceDefinitions.FindId(ref.ParentIdefId)
+    if idef is None or depth > 4:
+        return None
+    ms = []
+    for oid in idef.GetObjectIds():
+        ob = model.Objects.FindId(oid)
+        if ob is None:
+            continue
+        g = ob.Geometry
+        if isinstance(g, rhino3dm.InstanceReference):
+            m = _instance_mesh(model, g, scale, cache, depth + 1)
+        else:
+            key = str(ob.Attributes.Id)
+            if key not in cache:
+                cache[key] = geometry_to_mesh(g, scale)
+            m = cache[key][0]
+            m = m.copy() if m is not None else None
+        if m is not None:
+            ms.append(m)
+    if not ms:
+        return None
+    m = trimesh.util.concatenate(ms)
+    m.apply_transform(_xform_matrix(ref.Xform, scale))
+    return m
+
+
+def _f32(mesh):
+    """Coordinates at single precision, exactly as the disk cache stores them, so a file gives the same mesh whether
+    it was just tessellated or read back from the cache (results used to differ between the two)."""
+    if mesh is None:
+        return None
+    return trimesh.Trimesh(np.asarray(mesh.vertices, np.float32).astype(np.float64), np.asarray(mesh.faces), process=False)
+
+
+def _worker(args):
+    """Process-pool worker: re-read the file and mesh a slice of its objects."""
+    path, idxs = args
+    model = rhino3dm.File3dm.Read(path)
+    scale = mm_per_unit(model)
+    out = []
+    for i in idxs:
+        ob = model.Objects[i]
+        try:
+            m, native = geometry_to_mesh(ob.Geometry, scale)
+        except Exception:
+            m, native = None, False
+        out.append((str(ob.Attributes.Id), None if m is None else (m.vertices, m.faces), native))
+    return out
+
+
+def _prewarm(path, model, cache, min_items=24):
+    """Tessellate every plain-geometry object in parallel processes (the slow step for 'Save Small' files)."""
+    todo = []
+    for i in range(len(model.Objects)):
+        ob = model.Objects[i]
+        if str(ob.Attributes.Id) in cache or isinstance(ob.Geometry, rhino3dm.InstanceReference):
+            continue
+        todo.append(i)
+    if len(todo) < min_items:
+        return
+    from concurrent.futures import ProcessPoolExecutor
+    from .resources import worker_count
+    n = worker_count()
+    if n == 0:                                # low memory / few cores: the serial path below is safer
+        return
+    chunks = [todo[k::n * 4] for k in range(n * 4)]
+    try:
+        with ProcessPoolExecutor(max_workers=n) as ex:
+            for res in ex.map(_worker, [(path, c) for c in chunks if c]):
+                for key, vf, native in res:
+                    cache[key] = (None if vf is None else _f32(trimesh.Trimesh(vf[0], vf[1], process=False)), native)
+    except Exception:
+        pass                                  # serial path below fills whatever is missing
+
+
+CACHE_VERSION = 1            # bump when tessellation/classification-relevant meshing changes
+CACHE_DIR = os.environ.get("PRONG_CACHE_DIR", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".cache"))
+
+
+def _disk_path(sha: str) -> str:
+    return os.path.join(CACHE_DIR, f"{sha}.v{CACHE_VERSION}.npz")
+
+
+def _disk_load(sha: str, cache: dict) -> None:
+    p = _disk_path(sha)
+    if not os.path.exists(p):
+        return
+    try:
+        with np.load(p, allow_pickle=False) as z:
+            keys, native, empty = z["keys"], z["native"], set(z["empty"].tolist())
+            for k, nat in zip(keys.tolist(), native.tolist()):
+                if k in empty:
+                    cache[k] = (None, False)
+                else:
+                    cache[k] = (trimesh.Trimesh(z["v_" + k], z["f_" + k], process=False), bool(nat))
+    except Exception:
+        cache.clear()                          # corrupt/old cache: just rebuild
+
+
+def _disk_save(sha: str, cache: dict) -> None:
+    try:
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        arrays, keys, native, empty = {}, [], [], []
+        for k, (m, nat) in cache.items():
+            keys.append(k)
+            native.append(nat)
+            if m is None:
+                empty.append(k)
+            else:
+                arrays["v_" + k] = np.asarray(m.vertices, np.float32)
+                arrays["f_" + k] = np.asarray(m.faces, np.uint32)
+        tmp = _disk_path(sha) + ".tmp.npz"
+        np.savez(tmp, keys=np.array(keys), native=np.array(native), empty=np.array(empty, dtype=str), **arrays)
+        os.replace(tmp, _disk_path(sha))
+        # keep the folder small: newest 5 files
+        files = sorted((os.path.join(CACHE_DIR, f) for f in os.listdir(CACHE_DIR) if f.endswith(".npz")),
+                       key=os.path.getmtime, reverse=True)
+        for f in files[5:]:
+            os.remove(f)
+    except Exception:
+        pass                                   # a cache failure must never break processing
+
+
+def load(path: str):
+    with open(path, "rb") as fh:
+        sha = hashlib.sha1(fh.read()).hexdigest()
+    model = rhino3dm.File3dm.Read(path)
+    if model is None:
+        raise ValueError("Could not read .3dm file")
+    scale = mm_per_unit(model)
+    if sha not in _CACHE:
+        while len(_CACHE) >= _CACHE_MAX:
+            _CACHE.pop(next(iter(_CACHE)))
+        _CACHE[sha] = {}
+    cache = _CACHE[sha]
+    if not cache:
+        _disk_load(sha, cache)
+    n_before = len(cache)
+    _prewarm(path, model, cache)
+    parts: list[Part] = []
+    for i in range(len(model.Objects)):
+        ob = model.Objects[i]
+        a = ob.Attributes
+        if a.IsInstanceDefinitionObject:             # block definition geometry; only its instances are drawn
+            parts.append(Part(i, a.Id, a.Name or "", _layer_name(model, a), None, "HIDDEN"))
+            continue
+        g = ob.Geometry
+        key = str(a.Id)
+        if key not in cache:
+            if isinstance(g, rhino3dm.InstanceReference):
+                cache[key] = (_f32(_instance_mesh(model, g, scale, cache)), False)
+            else:
+                m_new, nat_new = geometry_to_mesh(g, scale)
+                cache[key] = (_f32(m_new), nat_new)
+        mesh, native = cache[key]
+        parts.append(Part(i, a.Id, a.Name or "", _layer_name(model, a), mesh, "STATIC", native, _color(model, a)))
+    if len(cache) != n_before:
+        _disk_save(sha, cache)
+    classify(parts)
+    return model, parts, scale
+
+
+def _pca_extents(mesh) -> np.ndarray:
+    """Size along the mesh's own principal axes, so a tilted prong still reads as long and thin."""
+    v = np.asarray(mesh.vertices, float)
+    c = v - v.mean(0)
+    _, vec = np.linalg.eigh(np.cov(c.T))
+    q = c @ vec
+    return q.max(0) - q.min(0)
+
+
+def classify(parts: list[Part]) -> None:
+    for p in parts:
+        label = f"{p.layer} {p.name}"
+        if p.mesh is None or p.kind == "HIDDEN":
+            continue
+        if _has(label, GEM_KW) and not _has(label, PRONG_KW):
+            p.kind = "GEM"
+        elif _has(label, PRONG_KW):
+            p.kind = "PRONG"
+    # geometric gem fallback only when no gem is identified by name (avoids clasp/hardware false positives)
+    named_gems = any(p.kind == "GEM" for p in parts)
+    for p in parts:
+        if not named_gems and p.kind == "STATIC" and p.mesh is not None and _looks_like_gem(p.mesh) and not _has(f"{p.layer} {p.name}", NOT_GEM_KW):
+            p.kind = "GEM"
+    gems = [p for p in parts if p.kind == "GEM"]
+    for p in parts:
+        if p.kind != "STATIC" or p.mesh is None or not gems or _has(f"{p.layer} {p.name}", NOT_PRONG_KW):
+            continue
+        ext = np.sort(_pca_extents(p.mesh))
+        if ext[2] / max(ext[0], 1e-6) < 2.0 or ext[1] > 2.5:      # not elongated / too fat
+            continue
+        for g in gems:
+            gb = g.mesh.bounds
+            pb = p.mesh.bounds
+            pad = 1.5
+            if np.all(pb[0] <= gb[1] + pad) and np.all(pb[1] >= gb[0] - pad):
+                p.kind = "PRONG"
+                break

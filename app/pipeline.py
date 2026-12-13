@@ -1,0 +1,345 @@
+"""End-to-end orchestration: parse -> gem frames -> trim/polish prongs -> export."""
+from __future__ import annotations
+import logging
+import numpy as np
+import rhino3dm
+import trimesh
+from . import parser, geometry_engine as ge, trimmer, exporter, extend as ext
+from .resources import worker_count
+
+log = logging.getLogger("prong-trimmer")
+PARALLEL_MIN_JOBS = 8
+QUALITY = {"fast": (0.10, 6), "standard": (0.06, 8), "high": (0.035, 14)}   # tip mesh edge (mm), smoothing passes
+FLUSH_DEG = 15.0      # "flush" head finish: the cut follows the crown slope, this many degrees off the table plane
+
+
+def _flush_plane(mesh, frames, origin, normal, deg=None):
+    """Tilt the trim plane so it slopes down towards the outside of the stone (like the crown), keeping the highest
+    point of the cut exactly at the requested height. Falls back to the flat plane if the direction is unclear."""
+    fr = min(frames, key=lambda f: float(np.linalg.norm(f.normal - normal)))
+    if deg is None:                                            # follow this stone's own crown slope
+        deg = float(np.clip(fr.crown_deg, 8.0, 30.0))
+    v = np.asarray(mesh.vertices)
+    h = v @ normal
+    top = v[h > h.max() - 0.3]
+    c = top.mean(0)
+    r = float(np.linalg.norm((top - c) - np.outer((top - c) @ normal, normal), axis=1).mean())
+    u = (c - fr.center) - normal * float((c - fr.center) @ normal)
+    if np.linalg.norm(u) < 1e-6 or r <= 0:
+        return origin, normal
+    u /= np.linalg.norm(u)
+    t = np.radians(deg)
+    n2 = normal * np.cos(t) + u * np.sin(t)
+    c_plane = c - normal * float((c - origin) @ normal)          # point of the flat plane above the prong centre
+    return c_plane - normal * (r * np.tan(t)), n2 / np.linalg.norm(n2)
+
+
+def _run_jobs(jobs):
+    """Trim jobs in worker processes when the machine has the memory for it, else serially."""
+    n = worker_count() if len(jobs) >= PARALLEL_MIN_JOBS else 0
+    if n >= 2:
+        try:
+            from concurrent.futures import ProcessPoolExecutor
+            with ProcessPoolExecutor(max_workers=n) as ex:
+                res = list(ex.map(trimmer.trim_job, jobs, chunksize=max(1, len(jobs) // (n * 4))))
+            # a worker can fail where the main process does not (seen when memory is tight): give those one more go here
+            for i, r in enumerate(res):
+                if r[1].get("status") == "untouched":
+                    again = trimmer.trim_job(jobs[i])
+                    if again[1].get("status") != "untouched":
+                        log.warning("object %s failed in a worker (%s) but succeeded on retry", r[0], r[1].get("reason"))
+                        res[i] = again
+            return res
+        except Exception as e:                  # e.g. cannot spawn / out of memory -> fall back, never fail
+            log.warning("parallel trim failed (%s); running serially", e)
+    return [trimmer.trim_job(j) for j in jobs]
+
+
+def _heights(mesh, frames, idxs):
+    """Tip height above the girdle and above the table, along the stone's own normal."""
+    og, n = ge.choose_plane(frames, idxs, 0.0, "above_girdle")
+    ot, _ = ge.choose_plane(frames, idxs, 0.0, "above_table")
+    top = float((np.asarray(mesh.vertices) @ n).max())
+    return {"hg": round(top - float(og @ n), 3), "ht": round(top - float(ot @ n), 3), "idxs": idxs}
+
+
+class _GemFit:
+    """Lazy per-stone data for fit checks: a solid for overlap volume and surface points for gap distance."""
+    def __init__(self, part):
+        self.part, self._m, self._tree = part, None, None
+
+    def solid(self):
+        if self._m is None:
+            try:
+                self._m = trimmer._to_manifold(self.part.mesh)
+            except Exception:
+                self._m = False
+        return self._m or None
+
+    def tree(self):
+        if self._tree is None:
+            from scipy.spatial import cKDTree
+            pts, _ = trimesh.sample.sample_surface(self.part.mesh, 8000, seed=3)
+            self._tree = cKDTree(pts)
+        return self._tree
+
+
+def _keep_out(frame_parts, idxs, cache):
+    """Surface points of the stones this prong touches (used to keep the polish from moving metal into a stone)."""
+    out = []
+    for i in idxs:
+        if i not in cache:
+            pts, _ = trimesh.sample.sample_surface(frame_parts[i].mesh, 4000, seed=11)
+            cache[i] = np.asarray(pts)
+        out.append(cache[i])
+    return np.vstack(out) if out else None
+
+
+def _fit(mesh, gems):
+    """How the prong sits against its stone(s): volume shared with the stone (mm3, the setting 'bite') and the
+    closest distance between the two surfaces (mm)."""
+    overlap, closest = 0.0, float("inf")
+    pts, _ = trimesh.sample.sample_surface(mesh, 400, seed=5)
+    pm = None
+    for g in gems:
+        closest = min(closest, float(g.tree().query(pts)[0].min()))
+        gs = g.solid()
+        if gs is not None:
+            try:
+                pm = pm or trimmer._to_manifold(mesh)
+                overlap += float((pm ^ gs).volume())
+            except Exception:
+                pass
+    return {"overlap_mm3": round(overlap, 4), "closest_mm": round(closest, 3)}
+
+
+def process(input_path: str, output_path: str, prong_height_mm: float,
+            tip_roundness: float = 0.7, mode: str = "above_girdle", with_parts: bool = False,
+            finish: str = "dome", quality: str = "high", extend: bool = False, join_metal: bool = False,
+            lay_flat: bool = False, drop_curves: bool = False, layer_heights: dict | None = None,
+            drop_loose: bool = False, remove=None, layer_scales: dict | None = None, keep_prongs: bool = False, round_beads: bool = False,
+            nurbs_path: str | None = None, nurbs3dm_path: str | None = None, blend: bool = False):
+    """extend: raise prong / bead tips that end below the requested height up to it.
+    join_metal: write all metal as one fused mesh. lay_flat: turn the ring so it rests on Z = 0, finger axis up.
+    drop_curves: leave construction curves out of the output.
+    layer_heights: {stone layer name -> height in mm} for stone groups that need their own height.
+    drop_loose: leave out small metal pieces that are not attached to the ring. remove: object indices to leave out.
+    layer_scales: {stone layer name -> {"scale": 1.06, "anchor": "culet" | "table"}} resizes the stones of a group
+    before anything is measured, so prong heights follow the resized stones.
+    keep_prongs: with join_metal, fuse only the body and leave the prongs as separate objects.
+    round_beads: dome the bead tips of a micro setting (beads modelled as blocks inside a larger body).
+    nurbs_path: also write the result as exact NURBS solids to this STEP file (see app/nurbs.py);
+    nurbs3dm_path: and / or as a .3dm of real polysurfaces (see app/brep3dm.py)."""
+    model, parts, scale = parser.load(input_path)
+    is_metal = lambda p: p.kind in ("PRONG", "STATIC") and p.mesh is not None and len(p.mesh.faces)
+    gone = {int(i) for i in (remove or [])} & {p.index for p in parts if p.kind in ("PRONG", "STATIC")}
+    if drop_loose:
+        try:
+            gone |= set(ext.loose_parts([p for p in parts if is_metal(p) and p.index not in gone]))
+        except Exception as e:
+            log.warning("loose-part search failed: %s", e)
+    kept_parts = parts
+    gem_x = {}
+    for p in parts:                              # resize stones first: every height below is measured on the new stone
+        cfg = (layer_scales or {}).get(p.layer) if p.kind == "GEM" and p.mesh is not None else None
+        if not cfg or abs(float(cfg.get("scale", 1.0)) - 1.0) < 1e-6:
+            continue
+        try:
+            T = ext.resize_matrix(ge.analyze_gem(p.mesh), p.mesh.vertices, float(cfg["scale"]), cfg.get("anchor", "culet"))
+            m = p.mesh.copy()                    # the loaded mesh is cached between requests: never change it in place
+            m.apply_transform(T)
+            p.mesh, gem_x[p.index] = m, T
+        except Exception as e:
+            log.warning("could not resize stone %s: %s", p.index, e)
+    parts = [p for p in parts if p.index not in gone]
+    gem_parts = [p for p in parts if p.kind == "GEM"]
+    prong_parts = [p for p in parts if p.kind == "PRONG"]
+    frames, frame_parts = [], []
+    for g in gem_parts:
+        try:
+            frames.append(ge.analyze_gem(g.mesh))
+            frame_parts.append(g)
+        except Exception as e:
+            log.warning("gem %s analysis failed: %s", g.name, e)
+    if layer_heights:                            # per stone group; a prong between two groups takes the higher plane
+        prong_height_mm = np.array([float(layer_heights.get(g.layer, prong_height_mm)) for g in frame_parts])
+    if mode == "above_table" and np.min(prong_height_mm) < 0 and frames:
+        # below the table is fine, but a tip must still end above the girdle or it holds nothing
+        floor = np.array([ge.MIN_ABOVE_GIRDLE_MM - (f.table_h - f.girdle_h) for f in frames])
+        prong_height_mm = np.maximum(np.broadcast_to(np.asarray(prong_height_mm, float), floor.shape), floor)
+    removed = sorted(gone)
+    report = {"removed": removed, "stones_resized": len(gem_x), "gems": len(frames), "prongs": len(prong_parts), "trimmed": 0, "untouched": 0, "details": [], "heights": {}}
+
+    gem_pts = {}
+    # 1) plan: match each prong to its stone(s) and pick the trim plane; drop the ones that need no work
+    entries, jobs = [], []
+    for p in prong_parts:
+        entry = {"object": p.name or str(p.obj_id), "layer": p.layer, "index": p.index}
+        entries.append(entry)
+        try:
+            idxs = ge.associate(p.mesh, frames)
+            if not idxs:
+                raise trimmer.TrimError("no matching gem")
+            origin, normal = ge.choose_plane(frames, idxs, prong_height_mm, mode)
+            if finish == "flush":
+                origin, normal = _flush_plane(p.mesh, frames, origin, normal)
+            entry["_idx"], entry["_h"] = p.index, _heights(p.mesh, frames, idxs)
+            entry["_p"] = p
+            entry["_plane"] = (origin, normal)
+            if float(((p.mesh.vertices - origin) @ normal).max()) <= 1e-4:
+                entry.update(status="skipped", reason="already at or below trim plane")
+                continue
+            entry["_job"] = len(jobs)
+            jobs.append((p.index, np.asarray(p.mesh.vertices), np.asarray(p.mesh.faces),
+                         origin, normal, tip_roundness, *QUALITY[quality], _keep_out(frame_parts, idxs, gem_pts)))
+        except Exception as e:                   # failsafe: original geometry stays in the file
+            entry.update(status="untouched", reason=str(e))
+
+    # 2) trim + polish (parallel if memory allows)
+    results = _run_jobs(jobs)
+
+    # 3) assemble
+    replacements, gem_fit, planes = {}, {}, {}
+    for entry in entries:
+        j = entry.pop("_job", None)
+        pi, h0, pp = entry.pop("_idx", None), entry.pop("_h", None), entry.pop("_p", None)
+        plane = entry.pop("_plane", None)
+        if plane is not None and j is not None and results[j][2] is not None:
+            planes[pp.index] = plane
+        if j is not None:
+            key, info, v, f = results[j]
+            entry.update(info)
+            if v is not None:
+                replacements[key] = trimesh.Trimesh(v, f, process=False)
+        if pi is not None and h0 is not None:
+            m1 = replacements.get(pi)
+            h1 = _heights(m1, frames, h0["idxs"]) if m1 is not None else h0
+            report["heights"][str(pi)] = {"hg0": h0["hg"], "ht0": h0["ht"], "hg1": h1["hg"], "ht1": h1["ht"]}
+        if entry["status"] == "trimmed" and pp is not None and pi in replacements:
+            try:                                   # stone fit before / after the trim
+                gl = [gem_fit.setdefault(i, _GemFit(frame_parts[i])) for i in h0["idxs"]]
+                b, a = _fit(trimmer._prepare(pp.mesh), gl), _fit(replacements[pi], gl)
+                touched = lambda m: m["overlap_mm3"] > 1e-5 or m["closest_mm"] < 0.03
+                entry["fit"] = {"overlap_before": b["overlap_mm3"], "overlap_after": a["overlap_mm3"],
+                                "closest_after_mm": a["closest_mm"],
+                                "touches_stone": bool(touched(a)),
+                                "lost_contact": bool(touched(b) and not touched(a)),
+                                "cuts_into_stone_more": bool(a["overlap_mm3"] > b["overlap_mm3"] + 1e-3)}
+            except Exception as e:
+                entry["fit"] = {"error": str(e)}
+        if entry["status"] == "trimmed":
+            report["trimmed"] += 1
+        else:
+            report["untouched"] += 1
+        report["details"].append(entry)
+    fits = [d["fit"] for d in report["details"] if "fit" in d and "error" not in d["fit"]]
+    report["fit"] = {"checked": len(fits), "touching_stone": sum(f["touches_stone"] for f in fits),
+                     "lost_contact": sum(f["lost_contact"] for f in fits),
+                     "cutting_into_stone_more": sum(f["cuts_into_stone_more"] for f in fits)}
+    report["extended"] = report["beads_rounded"] = 0
+    ext_planes, bead_specs, mesh_extended = {}, {}, set()      # what the NURBS file repeats on the exact surfaces
+    if round_beads:                              # micro setting: block-shaped beads become domed beads
+        for p in parts:
+            if p.kind != "STATIC" or p.mesh is None or not len(p.mesh.faces):
+                continue
+            try:
+                lo, hi = p.mesh.bounds
+                near = [i for i, g in enumerate(frames)
+                        if np.linalg.norm(np.maximum(np.maximum(lo - g.center, g.center - hi), 0.0)) <= 1.7 * g.radius]
+                new, n = ext.round_beads(p.mesh, frames, near, edge=max(QUALITY[quality][0], 0.05)) if near else (None, 0)
+            except Exception as e:
+                log.warning("bead rounding failed on object %s: %s", p.index, e)
+                continue
+            if new is not None:
+                replacements[p.index] = new
+                if nurbs_path:
+                    try:
+                        from . import nurbs
+                        bead_specs[p.index] = nurbs.find_beads(p.mesh, frames, near)
+                    except Exception as e:
+                        log.warning("bead search failed on object %s: %s", p.index, e)
+                report["beads_rounded"] += n
+                report["details"].append({"object": p.name or str(p.obj_id), "layer": p.layer, "index": p.index,
+                                          "kind": p.kind, "status": "rounded", "stones": n})
+    if extend:                                   # 4) grow tips that are too short (prongs and beads inside larger bodies)
+        for p in parts:
+            if p.kind not in ("PRONG", "STATIC") or p.mesh is None or not len(p.mesh.faces):
+                continue
+            try:
+                cur = replacements.get(p.index, p.mesh)
+                lo, hi = cur.bounds
+                near = [i for i, g in enumerate(frames)
+                        if np.linalg.norm(np.maximum(np.maximum(lo - g.center, g.center - hi), 0.0)) <= 1.7 * g.radius]
+                used = {}
+                new, gain = ext.extend_tips(cur, frames, near, prong_height_mm, mode, used=used) if near else (None, 0.0)
+            except Exception as e:
+                log.warning("extend failed on object %s: %s", p.index, e)
+                continue
+            if new is None:
+                continue
+            replacements[p.index] = new
+            if p.kind == "PRONG" and len(used) == 1:           # exact version: one stone, one plane
+                (si, (tgt, _)), = used.items()
+                g = frames[si]
+                ext_planes[p.index] = (g.center + g.normal * (g.girdle_h + tgt), g.normal)
+            else:
+                mesh_extended.add(p.index)                    # beads inside a body: stretched in the mesh only
+            report["extended"] += 1
+            d = next((x for x in report["details"] if x.get("index") == p.index), None)
+            if d is None:
+                d = {"object": p.name or str(p.obj_id), "layer": p.layer, "index": p.index, "kind": p.kind}
+                report["details"].append(d)
+            elif d["status"] not in ("trimmed", "rounded"):
+                report["untouched"] -= 1
+            d.pop("reason", None)
+            d.update(status="extended", raised_mm=round(float(gain), 3))
+            if p.kind == "PRONG" and str(p.index) in report["heights"]:
+                h0 = report["heights"][str(p.index)]
+                h1 = _heights(new, frames, ge.associate(p.mesh, frames) or near)
+                h0.update(hg1=h1["hg"], ht1=h1["ht"])
+
+    metal = [p for p in parts if p.kind in ("PRONG", "STATIC") and p.mesh is not None and len(p.mesh.faces)]
+    joined = None
+    if join_metal and metal:
+        try:
+            body = [p for p in metal if not (keep_prongs and p.kind == "PRONG")]
+            mesh, fused, loose = ext.join([replacements.get(p.index, p.mesh) for p in body])
+            layer = max(body, key=lambda p: float(p.mesh.area)).index
+            joined = (mesh, [p.index for p in body], layer)
+            report["joined"] = {"parts": len(body), "prongs_kept": len(metal) - len(body), "fused": fused, "appended": loose, "watertight": bool(mesh.is_watertight)}
+        except Exception as e:                   # failsafe: keep the separate parts
+            report["joined"] = {"error": str(e)}
+    xform = None
+    if lay_flat and metal:
+        now = [replacements.get(p.index, p.mesh) for p in metal]
+        solid = [(float(m.volume), m.center_mass) for m in now if m.is_watertight and m.volume > 0]
+        cm = sum(v * c for v, c in solid) / sum(v for v, _ in solid) if solid else None
+        pts = [np.asarray(m.vertices) for m in now] + [np.asarray(g.mesh.vertices) for g in frame_parts]
+        xform = ext.lay_flat_matrix(np.vstack(pts), cm)
+        report["lay_flat"] = True
+    nurbs_path = nurbs_path or (nurbs3dm_path and nurbs3dm_path + ".step")
+    model_nurbs = rhino3dm.File3dm.Read(input_path) if nurbs_path else None   # export() below edits `model` in place
+    report["curves_removed"] = exporter.export(model, replacements, scale, output_path, joined=joined,
+                                               xform=xform, drop_curves=drop_curves, remove=removed,
+                                               gem_xforms=gem_x)
+    if nurbs_path:
+        try:
+            from . import nurbs
+            only_mesh = sorted(mesh_extended)
+            report["nurbs"] = nurbs.export_step(model_nurbs, scale, parts, planes, tip_roundness, nurbs_path,
+                                                removed=set(removed), gem_xforms=gem_x, xform=xform, mesh_only=only_mesh,
+                                                input_path=input_path, extend_planes=ext_planes, bead_specs=bead_specs,
+                                                # prongs are fused into the body they stand on, with a rounded join
+                                                # (hand-finished look); every other metal part stays separate
+                                                join=[p.index for p in metal] if blend else None,
+                                                blend=[p.index for p in metal if p.kind == "PRONG"] if blend else None,
+                                                brep_path=nurbs3dm_path)
+        except Exception as e:                   # the mesh result is still good: report, do not fail
+            report["nurbs"] = {"error": str(e)}
+    shown = report["nurbs"].pop("_preview", {}) if nurbs_path and isinstance(report.get("nurbs"), dict) else {}
+    if with_parts and shown:                     # the Result view shows the NURBS result itself (what is downloaded)
+        replacements = {**replacements, **shown}
+    parts = kept_parts                           # the caller's preview still knows every object
+    if with_parts and gem_x:                     # the preview shows the resized stones too
+        replacements = {**replacements, **{p.index: p.mesh for p in parts if p.index in gem_x}}
+    return (report, parts, replacements) if with_parts else report
