@@ -1,6 +1,7 @@
-rhino3dm>=8.0
+rhino3dm>=8.0,<9
 trimesh>=4.0
 manifold3d>=2.5
+cadquery-ocp
 numpy
 scipy
 fastapi
