@@ -227,6 +227,7 @@ def _ring_section_loop(P, origin, axis):
 
 
 WHY = []
+CYL_FACTORS = (1.0, 0.99, 0.97)          # stem-radius factors tried for the new tip cylinder, first that fuses cleanly wins
 
 
 def _smooth_one(solid, mesh, o, n, ct, bead):
@@ -266,47 +267,51 @@ def _smooth_one(solid, mesh, o, n, ct, bead):
     r0 = float(np.mean([r[1] for d, r in ok if H <= d <= H + 0.2]))
     t = float((o - c0) @ n) / float(a @ n)
     apex = c0 + a * t
-    rb = bead * r0
-    centre = apex - a * rb
-    base = c0
-    L = float((centre - base) @ a)
-    if L <= 0.05:
-        WHY.append("short")
-        return None
-    A = gp_Ax2(gp_Pnt(*[float(x) for x in c0]), gp_Dir(*[float(x) for x in a]))
-    col = BRepPrimAPI_MakeCylinder(A, float(1.35 * r0), float(t + 2 * rb + 0.5)).Shape()   # the column the old top sits in
-    cyl = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(*[float(x) for x in base]), gp_Dir(*[float(x) for x in a])), 0.97 * r0, L).Shape()   # starts on the cut plane, a hair thinner, so no edge lies on the old stem
-    ball = BRepPrimAPI_MakeSphere(gp_Ax2(gp_Pnt(*[float(x) for x in centre]), gp_Dir(*[float(x) for x in a])), float(rb)).Shape()
-    import time as _t; _t0 = _t.time()
-    cut = BRepAlgoAPI_Cut(solid, col)
-    WHY.append(f'cut {_t.time()-_t0:.1f}')
-    if not cut.IsDone():
-        return None
-    out = BRepAlgoAPI_Fuse(BRepAlgoAPI_Fuse(cut.Shape(), cyl).Shape(), ball)
-    if not out.IsDone():
-        return None
-    WHY.append(f'fuse {_t.time()-_t0:.1f}')
-    r = out.Shape()
-    v0, v1 = _volume(solid), _volume(r)
-    if _solid_count(r) != 1 or not BRepCheck_Analyzer(r).IsValid() or abs(v1 - v0) > 0.12 * v0 + 0.1:
-        WHY.append(f"invalid n={_solid_count(r)} ok={BRepCheck_Analyzer(r).IsValid()} v0={v0:.3f} v1={v1:.3f}")
-        return None
-    try:                                                         # it must also convert to a valid polysurface
-        from . import brep3dm
-        bl = brep3dm.shape_to_breps(r)
-        if not all(b.IsValid for b in bl):
-            WHY.append("not writable: " + " | ".join(b.IsValidWithLog[1][:120] for b in bl if not b.IsValid))
+    # The ball has the same radius as the stem it sits on, so the sphere leaves the cylinder tangent at its equator:
+    # the tip flows out of the prong with no step or seam (a hand-finished look). The cylinder first tries the full
+    # stem radius; if the boolean cannot handle edges that coincide with the old stem, a hair thinner ones follow.
+    for cf in CYL_FACTORS:
+        rc = cf * r0
+        rb = bead * rc
+        centre = apex - a * rb
+        base = c0
+        L = float((centre - base) @ a)
+        if L <= 0.05:
+            WHY.append("short")
             return None
-    except Exception:
-        WHY.append("not writable")
-        return None
-    return r
+        A = gp_Ax2(gp_Pnt(*[float(x) for x in c0]), gp_Dir(*[float(x) for x in a]))
+        col = BRepPrimAPI_MakeCylinder(A, float(1.35 * r0), float(t + 2 * rb + 0.5)).Shape()   # the column the old top sits in
+        cyl = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(*[float(x) for x in base]), gp_Dir(*[float(x) for x in a])), float(rc), L).Shape()
+        ball = BRepPrimAPI_MakeSphere(gp_Ax2(gp_Pnt(*[float(x) for x in centre]), gp_Dir(*[float(x) for x in a])), float(rb)).Shape()
+        cut = BRepAlgoAPI_Cut(solid, col)
+        if not cut.IsDone():
+            continue
+        out = BRepAlgoAPI_Fuse(BRepAlgoAPI_Fuse(cut.Shape(), cyl).Shape(), ball)
+        if not out.IsDone():
+            continue
+        r = out.Shape()
+        v0, v1 = _volume(solid), _volume(r)
+        if _solid_count(r) != 1 or not BRepCheck_Analyzer(r).IsValid() or abs(v1 - v0) > 0.12 * v0 + 0.1:
+            WHY.append(f"invalid cf={cf} n={_solid_count(r)} ok={BRepCheck_Analyzer(r).IsValid()} v0={v0:.3f} v1={v1:.3f}")
+            continue
+        try:                                                     # it must also convert to a valid polysurface
+            from . import brep3dm
+            bl = brep3dm.shape_to_breps(r)
+            if not all(b.IsValid for b in bl):
+                WHY.append("not writable: " + " | ".join(b.IsValidWithLog[1][:120] for b in bl if not b.IsValid))
+                continue
+        except Exception:
+            WHY.append("not writable")
+            continue
+        return r
+    return None
 
 
-def smooth_tip(solid, origin, normal, bead: float = 1.12):
+def smooth_tip(solid, origin, normal, bead: float = 1.0):
     """Rebuild every prong top of a trimmed object as a clean round stem ending in a smooth ball, like a hand-finished
     prong: from the first height below the tip where the stem is a true circle of steady radius, the old top is cut
-    away and replaced by a cylinder of that radius and a sphere (bead x the radius) whose top touches the plane.
+    away and replaced by a cylinder of that radius and a sphere (bead x the radius, 1.0 = same radius so it is tangent
+    to the stem and blends in) whose top touches the plane.
     A prong that is not a plain round stem is left as it is. Returns (shape, number of prongs rebuilt)."""
     n = np.asarray(normal, float) / np.linalg.norm(normal)
     o = np.asarray(origin, float)
