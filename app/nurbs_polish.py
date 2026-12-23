@@ -486,7 +486,8 @@ def trim_and_round_retainers(shape, frames, roundness: float = 0.7) -> tuple:
         n = z["normal"]
         base = z["center"] + n * (z["girdle_h"] + z["target_h"])
         outer = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(*base), gp_Dir(*n)), float(1.50 * z["radius"]), 0.9).Shape()
-        inner = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(*base), gp_Dir(*n)), float(0.85 * z["radius"]), 0.95).Shape()
+        # Use 0.76 * R (raw castle inner face sits at ~0.80 * R) so trimming leaves no paper-thin inner flange
+        inner = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(*base), gp_Dir(*n)), float(0.76 * z["radius"]), 0.95).Shape()
         try:
             ring_tool = _cut(outer, [inner])
             trim_tools.append(ring_tool)
@@ -505,7 +506,7 @@ def trim_and_round_retainers(shape, frames, roundness: float = 0.7) -> tuple:
     cur = unify(cur)
     # 2) Round sharp convex edges inside the gem-retainer zones (single edge scan + bisect/per-edge fallback)
     import time
-    deadline = time.time() + 40.0
+    deadline = time.time() + 25.0
     targets = []
     for e, faces in _edge_face_map(cur):
         if len(faces) != 2:
@@ -530,8 +531,9 @@ def trim_and_round_retainers(shape, frames, roundness: float = 0.7) -> tuple:
             targets.append((L, mid))
     targets.sort(key=lambda x: -x[0])
     scale = min(1.0, max(0.5, roundness / 0.7))
-    radii = (0.06 * scale, 0.04 * scale, 0.025 * scale)
-    chamfers = (0.035 * scale, 0.02 * scale)
+    # Use smaller radii first so fillets fit cleanly on low ~0.15 mm trimmed castle walls instead of timing out
+    radii = (0.04 * scale, 0.025 * scale)
+    chamfers = (0.025 * scale,)
     cur, nf, nc = _apply_by_midpoints(cur, [m for _, m in targets[:60]], radii, chamfers, deadline)
     stats["rounded_edges"] += nf
     stats["chamfered_edges"] += nc

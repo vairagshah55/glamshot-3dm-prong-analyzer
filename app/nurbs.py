@@ -727,15 +727,23 @@ def _blend_job(args):
         op.Build()
         dt_f = time.time() - t_f
         if not op.IsDone():
+            skipped_fuse.add(pair_key)
+            _save_state(out, [(x[0], x[3]) for x in groups], merged, stats, skipped, skipped_fuse)
             blog.info("[nurbs-blend]   fuse FAILED in %.2fs (pair=%s)", dt_f, pair_key)
             return None
         r = op.Shape()
         vr = _volume(r)
-        if vr < max(a_v, b_v) * 0.995 or vr > a_v + b_v + 1e-4:
-            blog.info("[nurbs-blend]   fuse rejected (vol=%.2f, expect [%.2f..%.2f]) in %.2fs", vr, max(a_v, b_v) * 0.995, a_v + b_v, dt_f)
+        # Allow modest BRepGProp quadrature drift on fused curved B-splines (+2% + 0.05 mm³);
+        # the old `a_v + b_v + 1e-4` rejected valid fusions that drifted by 0.003–0.01 mm³.
+        if vr <= 0 or vr < max(a_v, b_v) * 0.99 or vr > (a_v + b_v) * 1.02 + 0.05:
+            skipped_fuse.add(pair_key)
+            _save_state(out, [(x[0], x[3]) for x in groups], merged, stats, skipped, skipped_fuse)
+            blog.info("[nurbs-blend]   fuse rejected (vol=%.2f, expect [%.2f..%.2f]) in %.2fs", vr, max(a_v, b_v) * 0.99, (a_v + b_v) * 1.02 + 0.05, dt_f)
             return None
         sc = _solid_count(r)
         if sc != 1 or not BRepCheck_Analyzer(r).IsValid():
+            skipped_fuse.add(pair_key)
+            _save_state(out, [(x[0], x[3]) for x in groups], merged, stats, skipped, skipped_fuse)
             blog.info("[nurbs-blend]   fuse rejected (solids=%d, pair=%s) in %.2fs", sc, pair_key, dt_f)
             return None
         blog.info("[nurbs-blend]   fuse OK in %.2fs (vol=%.2f)", dt_f, vr)
@@ -820,7 +828,7 @@ def _blend_job(args):
     return True
 
 
-def _blend_isolated(shapes, seed_flags, fillet, timeout: float = 90.0, max_total_s: float = 180.0):
+def _blend_isolated(shapes, seed_flags, fillet, timeout: float = 120.0, max_total_s: float = 360.0):
     """_fuse_all in a checkpointed child process: survives OCCT crashes and hard-terminates hangs."""
     import json
     import multiprocessing as mp
@@ -931,7 +939,7 @@ def _polish_job(args):
     return True
 
 
-def _polish_isolated(shape, frames, opts: dict, timeout: float = 90.0):
+def _polish_isolated(shape, frames, opts: dict, timeout: float = 180.0):
     """Run post-merge surgical polish in a child process; hard-terminates hangs and falls back cleanly."""
     import json
     import multiprocessing as mp
@@ -1217,12 +1225,14 @@ def export_step(model, scale: float, parts, planes: dict, roundness: float, out_
     polished = set()
     if gem_frames and any((clean_bores, trim_retainers, soften_edges)):
         gem_ids = {p.index for p in parts if p.kind == "GEM"}
-        metal_targets = [i for i, _, cl in items if cl and i not in gem_ids]
+        # Only polish substantial metal bodies or merged groups (skip tiny standalone prongs already smooth_tip'd)
+        metal_targets = [i for i, s, cl in items if cl and i not in gem_ids and (id(s) in alts or _volume(s) >= 2.0)]
+        target_set = set(metal_targets)
         log.info("[nurbs] surgical polish on %d closed metal solid(s) (opts=%s)", len(metal_targets), polish_opts)
         p_stats = []
         new_items = []
         for idx_pos, (i, s, closed) in enumerate(items):
-            if closed and i not in gem_ids:
+            if closed and i in target_set:
                 t_p = time.time()
                 log.info("[nurbs] polish solid obj=%s (%d/%d) ...", i, len(p_stats) + 1, len(metal_targets))
                 ns, ps = _polish_isolated(s, gem_frames, polish_opts)

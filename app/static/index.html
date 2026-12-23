@@ -65,7 +65,7 @@ button:disabled{opacity:.5;cursor:default}
 .lg .row{display:grid;grid-template-columns:1fr 1fr 1.3fr;gap:6px}.lg .row span{display:block;font-size:11px;color:#777;font-weight:400;text-transform:none;letter-spacing:0}
 .lg input,.lg select{width:100%;box-sizing:border-box;margin:0;padding:4px 6px;font-size:13px}
 #preset{margin:0 0 8px;background:#fff;color:#111;border:1px solid #111}
-#dlStep,#dlNurbs{display:none;margin-top:6px;text-align:center;background:#0b5cad;color:#fff;padding:9px;border-radius:6px;text-decoration:none}
+#dlStep,#dlNurbs,#dlMeshNurbs{display:none;margin-top:6px;text-align:center;background:#0b5cad;color:#fff;padding:9px;border-radius:6px;text-decoration:none}
 #dlStep{background:#fff;color:#0b5cad;border:1px solid #0b5cad}
 #shapeBar{display:flex;gap:12px;flex-wrap:wrap;flex-basis:100%;order:7;align-items:center;font-size:13px;color:#444;background:#fff;border-radius:8px;padding:6px 10px}
 #shapeBar label{display:flex;align-items:center;gap:5px;white-space:nowrap}
@@ -107,6 +107,7 @@ button:hover:not(:disabled){background:var(--navy-600);box-shadow:0 0 14px rgba(
 #b:hover:not(:disabled){background:linear-gradient(135deg,var(--gold-400),var(--gold-500));box-shadow:0 0 20px rgba(197,163,119,.5)}
 #b .spin{border-top-color:var(--navy-900);border-color:rgba(5,13,23,.25)}
 #dl{background:var(--navy-800);color:var(--gold-300)}
+#dlMeshNurbs{background:var(--navy-800)!important;color:var(--gold-300)!important}
 #dlNurbs{background:var(--gold-600)!important;color:#fff!important}
 #dlStep{background:#fff!important;color:var(--gold-700)!important;border:1px solid var(--gold-600)!important}
 #preset,#useRec{background:#fff;color:var(--navy-800);border:1px solid var(--gold-500)}
@@ -165,7 +166,7 @@ input[type=file]::file-selector-button{border:0;background:var(--navy-800);color
 input[type=checkbox]{accent-color:var(--gold-600)}
 .opts{gap:7px}.opt{font-size:13px;color:var(--navy-800)}
 #b{position:sticky;bottom:0;z-index:3;margin:18px 0 0;padding:14px;font-size:15px;border-radius:12px;box-shadow:0 -14px 14px -6px #fff,0 8px 22px rgba(176,141,91,.35);text-transform:uppercase;letter-spacing:.1em}
-#dl,#dlNurbs,#dlStep{border-radius:10px;font-size:13px;font-weight:600;padding:11px}
+#dl,#dlMeshNurbs,#dlNurbs,#dlStep{border-radius:10px;font-size:13px;font-weight:600;padding:11px}
 #msg{background:var(--ivory-50);border:1px solid var(--ivory-100);border-radius:10px;padding:10px 12px;color:#41536b;line-height:1.5}
 #msg:empty{display:none}
 form::after{content:"";display:block;height:20px}
@@ -290,13 +291,14 @@ button:focus-visible{outline:2px solid var(--gold-500);outline-offset:2px}
 <label class="opt"><input type="checkbox" name="drop_curves" value="true"> Remove loose curves</label>
 <label class="opt"><input type="checkbox" name="drop_loose" value="true"> Remove loose pieces (not attached to the ring)</label>
 <label class="opt"><input type="checkbox" name="drop_thin_strands" value="true"> Remove ultra-thin strands / hair wires (&lt; 0.10 mm)</label>
-<input type="hidden" name="nurbs" value="true">
+<label class="opt"><input type="checkbox" name="nurbs" value="true"> Also run legacy exact-CAD NURBS (slow, OpenCascade)</label>
 <div id="rmBox" class="opt" style="display:none"></div>
 <input type="hidden" name="remove" id="rmList">
 </div>
 <button id="b" disabled>Trim prongs</button>
 <a id="dl" href="#">Download trimmed.3dm (mesh)</a>
-<a id="dlNurbs" href="#">Download trimmed_nurbs.3dm (NURBS polysurfaces)</a>
+<a id="dlMeshNurbs" href="#">Download trimmed_mesh_to_nurbs.3dm (editable NURBS)</a>
+<a id="dlNurbs" href="#">Download trimmed_nurbs.3dm (OCCT NURBS)</a>
 <a id="dlStep" href="#">Download trimmed.step (same, as STEP)</a>
 <div id="msg"></div>
 <div id="ana" style="display:none">
@@ -355,7 +357,7 @@ button:focus-visible{outline:2px solid var(--gold-500);outline-offset:2px}
 <div id="views">
   <div class="pane"><h3>Original</h3><div class="cv" id="v1"><div class="ph">Choose a .3dm file to preview it</div></div>
     <div class="legend"><i style="background:#dbe9ff"></i>Gems<i style="background:#e8b84a"></i>Metal (prongs &amp; body)</div></div>
-  <div class="pane"><h3>Result <span id="srcTog" title="Mesh (Smooth) = unified bore-cleaned smooth metal solid; NURBS (Editable) = OpenCascade polysurface Brep file"><button type="button" data-src="mesh" class="on">Mesh (Smooth)</button><button type="button" data-src="nurbs" disabled>NURBS (Editable)</button></span></h3><div class="cv" id="v2"><div class="ph">The trimmed result appears here</div></div>
+  <div class="pane"><h3>Result <span id="srcTog" title="Mesh (Smooth) = instant unified smooth solid; Mesh → NURBS = automatic quad-remesh + SubD bicubic NURBS polysurface; NURBS (OCCT) = optional exact OpenCascade B-rep"><button type="button" data-src="mesh" class="on">Mesh (Smooth)</button><button type="button" data-src="m2n" disabled>Mesh → NURBS</button><button type="button" data-src="nurbs" disabled>NURBS (OCCT)</button></span></h3><div class="cv" id="v2"><div class="ph">The trimmed result appears here</div></div>
     <div class="legend"><i style="background:#dbe9ff"></i>Gems<i style="background:#e8b84a"></i>Metal (prongs &amp; body)</div></div>
 </div>
 </div>
@@ -595,7 +597,7 @@ const sig = it => { if (it._sig) return it._sig; it.geo.computeBoundingBox(); co
   return it._sig = [b.min.x,b.min.y,b.min.z,b.max.x,b.max.y,b.max.z].map(q).join(","); };
 const TRIMMAT = new THREE.MeshStandardMaterial({color:0x19b6a4, emissive:0x0a6b60, emissiveIntensity:0.5, metalness:0.4, roughness:0.35, side:THREE.DoubleSide});
 const SHOW = {GEM:true, PRONG:true, STATIC:true};
-let LOOK = "polished", EDGES = false, TRIS = false, TOOL = null, SRC = "mesh", JOB = null, MESH_ITEMS = null, NURBS_ITEMS = null, DEV_STATS = null;
+let LOOK = "polished", EDGES = false, TRIS = false, TOOL = null, SRC = "mesh", JOB = null, MESH_ITEMS = null, M2N_ITEMS = null, M2N_TIMER = null, NURBS_ITEMS = null, DEV_STATS = null;
 const HIDDEN = new Set(), PCOL = new Map(); let SOLO = null;
 const visibleFor = it => SHOW[it.kind] !== false && !HIDDEN.has(it.id) && (SOLO == null || it.id === SOLO);
 // ---- separate (exploded) view: every part is pulled apart from its stone, nothing is hidden --------------------------
@@ -980,8 +982,10 @@ file.onchange = async () => {
 };
 
 $("f").onsubmit = async e => {
-  e.preventDefault(); setBusy(true, "Trimming…"); $("dl").style.display="none"; $("dlStep").style.display="none"; $("dlNurbs").style.display="none";
-  msg("Processing… large files take about half a minute" + (true ? "; the NURBS file adds 2–8 minutes (each prong is cut on its exact surfaces)." : "."));
+  e.preventDefault(); setBusy(true, "Trimming…"); $("dl").style.display="none"; $("dlMeshNurbs").style.display="none"; $("dlStep").style.display="none"; $("dlNurbs").style.display="none";
+  if (M2N_TIMER) { clearInterval(M2N_TIMER); M2N_TIMER = null; }
+  const runOcct = !!$("f").nurbs.checked;
+  msg("Processing… creating smooth unified mesh" + (runOcct ? " (+ legacy OpenCascade NURBS, several minutes)." : "; Mesh → NURBS will launch automatically right after."));
   startLoad("v2", "Sending to server…", "");
   try {
     const r = await post("/api/process", new FormData($("f")), pct => {
@@ -1045,6 +1049,7 @@ $("f").onsubmit = async e => {
       + (nb.mesh_only.length ? `. ${nb.mesh_only.length} part(s) were stretched in the mesh file only` : "") + ".\n";
     msg(`Trimmed ${rep.trimmed} prong(s); left ${rep.untouched} untouched:\n` + fit + extra +
         Object.entries(why).sort((a,b)=>b[1]-a[1]).map(([k,n])=>`• ${n} × ${nice[k]||k}`).join("\n"));
+    startMeshToNurbs(j.job);
   } catch(err){ endLoad(); msg("Error: "+err.message); }
   setBusy(false);
 };
@@ -1187,7 +1192,12 @@ function flyTo(v, p, dist, dirIn){
 }
 async function closeupClick(v, ev){
   const h = hitAt(v, ev); if (!h) return;
-  if (v === views.v2 && SRC === "mesh" && !$("srcTog").querySelector('[data-src="nurbs"]').disabled) await setSource("nurbs");
+  const m2nBtn = $("srcTog").querySelector('[data-src="m2n"]');
+  const nbBtn = $("srcTog").querySelector('[data-src="nurbs"]');
+  if (v === views.v2 && SRC === "mesh") {
+    if (m2nBtn && !m2nBtn.disabled) await setSource("m2n");
+    else if (nbBtn && !nbBtn.disabled) await setSource("nurbs");
+  }
   flyTo(v, h.point.clone(), Math.max(1.2, (v.radius || 20) * 0.05));
 }
 function clearMeasure(v){
@@ -1263,18 +1273,58 @@ $("partsBtn").onclick = () => { $("parts").hidden = !$("parts").hidden; $("parts
 
 // ---- Result source: mesh or NURBS ----------------------------------------------------------------------------------
 function resetNurbs(canNurbs){
+  if (M2N_TIMER) { clearInterval(M2N_TIMER); M2N_TIMER = null; }
+  if (M2N_ITEMS) M2N_ITEMS.forEach(disposeIt);
+  M2N_ITEMS = null;
   if (NURBS_ITEMS) NURBS_ITEMS.forEach(disposeIt);
   NURBS_ITEMS = null; DEV_STATS = null;
   SRC = "mesh"; HIDDEN.clear(); SOLO = null; PCOL.clear();
   for (const b of $("srcTog").querySelectorAll("button")) b.classList.toggle("on", b.dataset.src === "mesh");
+  const m2nBtn = $("srcTog").querySelector('[data-src="m2n"]');
+  m2nBtn.disabled = true; m2nBtn.textContent = "Mesh → NURBS";
+  $("dlMeshNurbs").style.display = "none";
   $("srcTog").querySelector('[data-src="nurbs"]').disabled = !canNurbs;
   $("cmpBtn").disabled = !canNurbs;
   $("look").querySelector('[value="dev"]').disabled = true;
   if (LOOK === "dev") { LOOK = "polished"; $("look").value = "polished"; MATS = {}; describeLook(); }
   clearMeasure(views.v2); renderParts();
 }
+async function startMeshToNurbs(job){
+  const btn = $("srcTog").querySelector('[data-src="m2n"]');
+  btn.disabled = true; btn.textContent = "Mesh → NURBS ⟳";
+  try {
+    const r = await fetch("/api/mesh-to-nurbs/" + job, {method:"POST"});
+    if (!r.ok) { btn.textContent = "Mesh → NURBS (err)"; return; }
+  } catch (e) { btn.textContent = "Mesh → NURBS (err)"; return; }
+  M2N_TIMER = setInterval(async () => {
+    if (JOB !== job) { clearInterval(M2N_TIMER); M2N_TIMER = null; return; }
+    try {
+      const r = await fetch("/api/mesh-to-nurbs-status/" + job), st = await r.json();
+      if (st.status === "done") {
+        clearInterval(M2N_TIMER); M2N_TIMER = null;
+        btn.disabled = false; btn.textContent = "Mesh → NURBS ✓";
+        $("dlMeshNurbs").href = "/api/download-mesh-nurbs/" + job;
+        $("dlMeshNurbs").style.display = "block";
+        const s = st.stats || {};
+        $("msg").textContent += `\nMesh → NURBS ready: ${s.quads} quads → ${s.nurbs_faces} smooth C² NURBS face(s), solid=${s.solid}, valid=${s.valid}, err p50=${s.p50_mm} mm / p95=${s.p95_mm} mm (${s.file_mb} MB, ${s.elapsed_s}s).`;
+      } else if (st.status === "error") {
+        clearInterval(M2N_TIMER); M2N_TIMER = null;
+        btn.textContent = "Mesh → NURBS (failed)";
+        $("msg").textContent += `\nMesh → NURBS failed: ${st.error || "unknown error"}.`;
+      }
+    } catch (_) {}
+  }, 2000);
+}
 async function setSource(s){
   if (!JOB || s === SRC) return;
+  if (s === "m2n" && !M2N_ITEMS) {
+    startLoad("v2", "Loading Mesh → NURBS…", "Rendering the smooth degree (3, 3) bicubic NURBS polysurface.");
+    try {
+      const r = await fetch("/api/preview-mesh-nurbs/" + JOB), j = await r.json(); if (!r.ok) throw new Error(j.detail || r.status);
+      M2N_ITEMS = j.objects.map(o => ({id:200000 + o.i, idx:o.i, nurbs:true, name:o.name, layer:o.layer, kind:o.kind, color:o.color, geo:buildGeometry(o)}));
+    } catch (e) { endLoad(); msg("Could not load Mesh → NURBS: " + e.message); return; }
+    endLoad();
+  }
   if (s === "nurbs" && !NURBS_ITEMS) {
     startLoad("v2", "Meshing the NURBS result…", "Cutting the exact surfaces into fine triangles so fillets are visible. A few seconds.");
     try {
@@ -1285,7 +1335,7 @@ async function setSource(s){
   }
   SRC = s; HIDDEN.clear(); SOLO = null; clearMeasure(views.v2);
   for (const b of $("srcTog").querySelectorAll("button")) b.classList.toggle("on", b.dataset.src === s);
-  show("v2", s === "nurbs" ? NURBS_ITEMS : MESH_ITEMS, false);
+  show("v2", s === "nurbs" ? NURBS_ITEMS : (s === "m2n" ? M2N_ITEMS : MESH_ITEMS), false);
   highlight(picked); renderParts();
 }
 $("srcTog").onclick = e => { const b = e.target.closest("button"); if (b && !b.disabled) setSource(b.dataset.src); };

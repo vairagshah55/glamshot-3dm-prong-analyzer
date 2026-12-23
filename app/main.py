@@ -2,6 +2,7 @@ import json
 import os
 import shutil
 import tempfile
+import threading
 import time
 import uuid
 from collections import OrderedDict
@@ -19,6 +20,7 @@ from .rhino_version import SUPPORTED as RHINO_VERSIONS, resave
 log = configure_logging()
 app = FastAPI(title="GlamShot Prong Trimmer")
 _JOBS: "OrderedDict[str, str]" = OrderedDict()   # job id -> temp dir (kept for download, oldest evicted)
+_M2N_STATE: dict[str, dict] = {}
 CURRENT_RHINO = 7                                # what the pipeline writes; other versions are converted afterwards
 
 
@@ -199,7 +201,9 @@ def api_process(file: UploadFile = File(...), prong_height_mm: float = Form(...)
         f.write(str(rhino_version))
     _JOBS[job] = tmp
     while len(_JOBS) > 10:
-        shutil.rmtree(_JOBS.popitem(last=False)[1], ignore_errors=True)
+        old_job, old_dir = _JOBS.popitem(last=False)
+        _M2N_STATE.pop(old_job, None)
+        shutil.rmtree(old_dir, ignore_errors=True)
     log.info("[api/process:%s] DONE in %.2fs trimmed=%d untouched=%d", job[:8], time.time() - t0, report.get("trimmed", 0), report.get("untouched", 0))
     return {"job": job, "report": report, "preview": pv}
 
@@ -284,6 +288,86 @@ def api_download_step(job: str):
     if not os.path.exists(path):
         raise HTTPException(404, "unknown or expired job, or no NURBS file was written")
     return FileResponse(path, filename="trimmed.step", media_type="application/step")
+
+
+def _run_m2n_job(job: str, tmp: str, target_quads: int):
+    from . import mesh_to_nurbs as m2n
+    src = os.path.join(tmp, "out.3dm")
+    dst = os.path.join(tmp, "out_mesh_nurbs.3dm")
+    pv_cache = os.path.join(tmp, "m2n_preview.npz")
+    try:
+        try:
+            with open(os.path.join(tmp, "rhino_version.txt")) as f:
+                rver = int(f.read().strip())
+        except Exception:
+            rver = CURRENT_RHINO
+        log.info("[api/mesh-to-nurbs:%s] start target_quads=%d rhino=%d", job[:8], target_quads, rver)
+        stats = m2n.convert_3dm(src, dst, total_quads=target_quads, pack_faces=True,
+                                rhino_version=rver, preview_cache_path=pv_cache)
+        _M2N_STATE[job] = {"status": "done", "stats": stats}
+        log.info("[api/mesh-to-nurbs:%s] done: %s", job[:8], stats)
+    except Exception as e:
+        log.exception("[api/mesh-to-nurbs:%s] failed: %s", job[:8], e)
+        _M2N_STATE[job] = {"status": "error", "error": str(e)}
+
+
+@app.post("/api/mesh-to-nurbs/{job}")
+def api_start_mesh_to_nurbs(job: str, target_quads: int = Form(60000)):
+    """Start open-source QuadriFlow -> SubD -> bicubic NURBS conversion asynchronously on a finished Mesh job."""
+    tmp = _JOBS.get(job)
+    if not tmp or not os.path.exists(os.path.join(tmp, "out.3dm")):
+        raise HTTPException(404, "unknown or expired job")
+    cur = _M2N_STATE.get(job)
+    if cur and cur.get("status") in ("running", "done"):
+        return {"job": job, **cur}
+    tq = max(4000, min(90000, int(target_quads)))
+    _M2N_STATE[job] = {"status": "running", "target_quads": tq}
+    t = threading.Thread(target=_run_m2n_job, args=(job, tmp, tq), daemon=True)
+    t.start()
+    return {"job": job, "status": "running", "target_quads": tq}
+
+
+@app.get("/api/mesh-to-nurbs-status/{job}")
+def api_mesh_to_nurbs_status(job: str):
+    if job not in _JOBS:
+        raise HTTPException(404, "unknown or expired job")
+    return {"job": job, **_M2N_STATE.get(job, {"status": "idle"})}
+
+
+@app.get("/api/preview-mesh-nurbs/{job}")
+def api_preview_mesh_nurbs(job: str):
+    """Return the welded evaluated surface mesh of the generated Mesh->NURBS Brep alongside the gems."""
+    import numpy as np
+    import trimesh
+    tmp = _JOBS.get(job)
+    dst = os.path.join(tmp, "out_mesh_nurbs.3dm") if tmp else ""
+    pv_cache = os.path.join(tmp, "m2n_preview.npz")
+    if not tmp or not os.path.exists(dst):
+        raise HTTPException(404, "Mesh-to-NURBS result not ready")
+    src = os.path.join(tmp, "out.3dm")
+    _, parts, _ = parser.load(src)
+    # Keep gems from out.3dm and replace metal with the exact evaluated NURBS surface cache
+    if os.path.exists(pv_cache):
+        with np.load(pv_cache) as d:
+            m_nurbs = trimesh.Trimesh(d["v"].astype(np.float64), d["f"].astype(np.int64), process=False)
+        repl = {}
+        metal = [p for p in parts if p.kind in ("PRONG", "STATIC") and p.mesh is not None and len(p.mesh.faces)]
+        if metal:
+            keep = max(metal, key=lambda p: float(p.mesh.area)).index
+            repl[keep] = m_nurbs
+            keep_parts = [p for p in parts if p.kind == "GEM" or p.index == keep]
+            return from_parts(keep_parts, repl)
+    return from_parts(parts)
+
+
+@app.get("/api/download-mesh-nurbs/{job}")
+def api_download_mesh_nurbs(job: str):
+    tmp = _JOBS.get(job)
+    path = os.path.join(tmp, "out_mesh_nurbs.3dm") if tmp else ""
+    if not os.path.exists(path):
+        raise HTTPException(404, "unknown or expired job, or Mesh-to-NURBS file not ready")
+    return FileResponse(path, filename=f"trimmed_mesh_to_nurbs{_suffix(tmp)}.3dm",
+                        media_type="application/octet-stream")
 
 
 @app.post("/process-3dm")
