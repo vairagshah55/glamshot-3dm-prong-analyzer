@@ -2,6 +2,7 @@ import json
 import os
 import shutil
 import tempfile
+import time
 import uuid
 from collections import OrderedDict
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
@@ -10,10 +11,12 @@ from starlette.background import BackgroundTask
 
 from . import parser
 from .compare import compare
+from .logging_setup import configure_logging
 from .pipeline import process
 from .preview import preview, from_parts
 from .rhino_version import SUPPORTED as RHINO_VERSIONS, resave
 
+log = configure_logging()
 app = FastAPI(title="GlamShot Prong Trimmer")
 _JOBS: "OrderedDict[str, str]" = OrderedDict()   # job id -> temp dir (kept for download, oldest evicted)
 CURRENT_RHINO = 7                                # what the pipeline writes; other versions are converted afterwards
@@ -124,9 +127,15 @@ def health():
 @app.post("/api/preview")
 def api_preview(file: UploadFile = File(...)):
     tmp = tempfile.mkdtemp()
+    t0 = time.time()
     try:
-        return preview(_save_upload(file, tmp))
+        src = _save_upload(file, tmp)
+        log.info("[api/preview] start file=%s size=%.2f MB", file.filename, os.path.getsize(src) / 1e6)
+        out = preview(src)
+        log.info("[api/preview] done in %.2fs counts=%s", time.time() - t0, out.get("counts"))
+        return out
     except Exception as e:
+        log.exception("[api/preview] failed after %.2fs: %s", time.time() - t0, e)
         raise HTTPException(400, f"could not read file: {e}")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -140,36 +149,56 @@ def api_process(file: UploadFile = File(...), prong_height_mm: float = Form(...)
                 drop_curves: bool = Form(False), layer_heights: str = Form(""),
                 drop_loose: bool = Form(False), remove: str = Form(""),
                 layer_scales: str = Form(""), keep_prongs: bool = Form(False), round_beads: bool = Form(False),
-                nurbs: bool = Form(False), blend: bool = Form(False), rhino_version: int = Form(CURRENT_RHINO)):
+                nurbs: bool = Form(False), blend: bool = Form(False),
+                clean_bores: bool | None = Form(None), trim_retainers: bool | None = Form(None),
+                soften_edges: bool | None = Form(None), rhino_version: int = Form(CURRENT_RHINO)):
     _validate(prong_height_mm, tip_roundness, mode, finish, quality)
     _check_rhino_version(rhino_version)
     lh = _layer_heights(layer_heights)
     ls = _layer_scales(layer_scales)
     tmp = tempfile.mkdtemp()
     dst = os.path.join(tmp, "out.3dm")
+    t0 = time.time()
+    job = uuid.uuid4().hex
     try:
-        report, parts, repl = process(_save_upload(file, tmp), dst, prong_height_mm, tip_roundness, mode, with_parts=True, finish=finish, quality=quality, extend=extend,
+        src = _save_upload(file, tmp)
+        log.info(
+            "[api/process:%s] start file=%s (%.2f MB) h=%s mode=%s finish=%s round=%.2f q=%s "
+            "extend=%s join_metal=%s keep_prongs=%s round_beads=%s lay_flat=%s drop_curves=%s drop_loose=%s "
+            "nurbs=%s blend=%s clean_bores=%s trim_retainers=%s soften_edges=%s rhino=%d",
+            job[:8], file.filename, os.path.getsize(src) / 1e6, prong_height_mm, mode, finish, tip_roundness, quality,
+            extend, join_metal, keep_prongs, round_beads, lay_flat, drop_curves, drop_loose,
+            nurbs, blend, clean_bores, trim_retainers, soften_edges, rhino_version,
+        )
+        report, parts, repl = process(src, dst, prong_height_mm, tip_roundness, mode, with_parts=True, finish=finish, quality=quality, extend=extend,
                          join_metal=join_metal, lay_flat=lay_flat, drop_curves=drop_curves, layer_heights=lh,
                          drop_loose=drop_loose, remove=_indices(remove),
                          layer_scales=ls, keep_prongs=keep_prongs, round_beads=round_beads,
                          nurbs_path=os.path.join(tmp, "out.step") if nurbs else None,
-                         nurbs3dm_path=os.path.join(tmp, "out_nurbs.3dm") if nurbs else None, blend=blend)
+                         nurbs3dm_path=os.path.join(tmp, "out_nurbs.3dm") if nurbs else None, blend=blend,
+                         clean_bores=clean_bores, trim_retainers=trim_retainers, soften_edges=soften_edges)
         pv = from_parts(parts, repl, only_changed=True)     # the page already has the originals
     except Exception as e:
+        log.exception("[api/process:%s] failed after %.2fs: %s", job[:8], time.time() - t0, e)
         shutil.rmtree(tmp, ignore_errors=True)
         raise HTTPException(400, f"could not process file: {e}")
     try:
+        if rhino_version != CURRENT_RHINO:
+            log.info("[api/process:%s] re-saving output as Rhino %d", job[:8], rhino_version)
         vprob = _to_rhino_version([dst, os.path.join(tmp, "out_nurbs.3dm")], rhino_version)
-    except HTTPException:
+        if vprob:
+            log.warning("[api/process:%s] Rhino %d check warnings: %s", job[:8], rhino_version, vprob)
+    except HTTPException as e:
+        log.warning("[api/process:%s] Rhino %d resave failed: %s", job[:8], rhino_version, e.detail)
         shutil.rmtree(tmp, ignore_errors=True)
         raise
     report["rhino_version"] = {"version": rhino_version, "problems": vprob}
     with open(os.path.join(tmp, "rhino_version.txt"), "w") as f:
         f.write(str(rhino_version))
-    job = uuid.uuid4().hex
     _JOBS[job] = tmp
     while len(_JOBS) > 10:
         shutil.rmtree(_JOBS.popitem(last=False)[1], ignore_errors=True)
+    log.info("[api/process:%s] DONE in %.2fs trimmed=%d untouched=%d", job[:8], time.time() - t0, report.get("trimmed", 0), report.get("untouched", 0))
     return {"job": job, "report": report, "preview": pv}
 
 
@@ -183,13 +212,33 @@ def _nurbs_path(job: str) -> str:
 
 @app.get("/api/preview-nurbs/{job}")
 def api_preview_nurbs(job: str):
-    """The NURBS result, meshed finely enough to judge fillets (the Result pane normally shows the mesh result)."""
+    """The NURBS result, meshed finely enough to judge fillets and rounded rims smoothly."""
+    import rhino3dm
+    from . import tessellate
     path = _nurbs_path(job)
+    t0 = time.time()
+    log.info("[api/preview-nurbs:%s] meshing NURBS result %s", job[:8], os.path.basename(path))
     try:
-        _, parts, _ = parser.load(path)
+        model, parts, scale = parser.load(path)
+        remeshed = 0
+        for p in parts:
+            if p.kind in ("PRONG", "STATIC") and p.index < len(model.Objects):
+                g = model.Objects[p.index].Geometry
+                if isinstance(g, rhino3dm.Brep):
+                    try:
+                        m = tessellate.tessellate(g, 0.004 / scale, 0.14)
+                        if m is not None and len(m.faces):
+                            m.vertices *= scale
+                            p.mesh = m
+                            remeshed += 1
+                    except Exception as e:
+                        log.warning("[api/preview-nurbs:%s] fine mesh failed on obj %s: %s", job[:8], p.index, e)
+        out = from_parts(parts)
+        log.info("[api/preview-nurbs:%s] done in %.2fs remeshed=%d objects=%d", job[:8], time.time() - t0, remeshed, len(out["objects"]))
+        return out
     except Exception as e:
+        log.exception("[api/preview-nurbs:%s] failed after %.2fs: %s", job[:8], time.time() - t0, e)
         raise HTTPException(400, f"could not read the NURBS result: {e}")
-    return from_parts(parts)
 
 
 @app.post("/api/compare/{job}")
@@ -243,31 +292,52 @@ def process_3dm(file: UploadFile = File(...), prong_height_mm: float = Form(...)
                 drop_curves: bool = Form(False), layer_heights: str = Form(""),
                 drop_loose: bool = Form(False), remove: str = Form(""),
                 layer_scales: str = Form(""), keep_prongs: bool = Form(False), round_beads: bool = Form(False),
-                rhino_version: int = Form(CURRENT_RHINO)):
-    """Plain API: upload .3dm, get the trimmed .3dm back (rhino_version 5, 6 or 7: the Rhino file version to save as)."""
+                nurbs: bool = Form(False), blend: bool = Form(False),
+                clean_bores: bool | None = Form(None), trim_retainers: bool | None = Form(None),
+                soften_edges: bool | None = Form(None), rhino_version: int = Form(CURRENT_RHINO)):
+    """Plain API: upload .3dm, get the trimmed .3dm back (nurbs=true returns editable NURBS polysurfaces)."""
     _validate(prong_height_mm, tip_roundness, mode, finish, quality)
     _check_rhino_version(rhino_version)
     lh = _layer_heights(layer_heights)
     ls = _layer_scales(layer_scales)
     tmp = tempfile.mkdtemp()
     dst = os.path.join(tmp, "out.3dm")
+    nurbs_dst = os.path.join(tmp, "out_nurbs.3dm") if nurbs else None
+    t0 = time.time()
     try:
-        report = process(_save_upload(file, tmp), dst, prong_height_mm, tip_roundness, mode, finish=finish, quality=quality, extend=extend,
+        src = _save_upload(file, tmp)
+        log.info("[process-3dm] start file=%s (%.2f MB) h=%s mode=%s nurbs=%s blend=%s rhino=%d",
+                 file.filename, os.path.getsize(src) / 1e6, prong_height_mm, mode, nurbs, blend, rhino_version)
+        report = process(src, dst, prong_height_mm, tip_roundness, mode, finish=finish, quality=quality, extend=extend,
                          join_metal=join_metal, lay_flat=lay_flat, drop_curves=drop_curves, layer_heights=lh,
                          drop_loose=drop_loose, remove=_indices(remove),
-                         layer_scales=ls, keep_prongs=keep_prongs, round_beads=round_beads)
+                         layer_scales=ls, keep_prongs=keep_prongs, round_beads=round_beads,
+                         nurbs_path=None, nurbs3dm_path=nurbs_dst, blend=blend,
+                         clean_bores=clean_bores, trim_retainers=trim_retainers, soften_edges=soften_edges)
     except Exception as e:
+        log.exception("[process-3dm] failed after %.2fs: %s", time.time() - t0, e)
         shutil.rmtree(tmp, ignore_errors=True)
         raise HTTPException(400, f"could not process file: {e}")
+    send = nurbs_dst if (nurbs_dst and os.path.exists(nurbs_dst)) else dst
+    if nurbs and send == dst:
+        err = (report.get("nurbs") or {}).get("error", "NURBS export produced no file")
+        log.error("[process-3dm] NURBS export produced no file: %s", err)
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise HTTPException(400, f"could not build NURBS .3dm: {err}")
     try:
-        vprob = _to_rhino_version([dst], rhino_version)
+        vprob = _to_rhino_version([send], rhino_version)
+        if vprob:
+            log.warning("[process-3dm] Rhino %d check warnings: %s", rhino_version, vprob)
     except HTTPException:
         shutil.rmtree(tmp, ignore_errors=True)
         raise
+    log.info("[process-3dm] DONE in %.2fs file=%s (%.2f MB)", time.time() - t0, os.path.basename(send), os.path.getsize(send) / 1e6)
     headers = {"Access-Control-Expose-Headers": "X-Trim-Report, X-Rhino-Version-Warning",
                "X-Trim-Report": f"trimmed={report['trimmed']};untouched={report['untouched']}"}
     if vprob:                                                  # the older format could not keep everything
         headers["X-Rhino-Version-Warning"] = "; ".join(vprob)[:500]
-    return FileResponse(dst, filename="trimmed.3dm" if rhino_version == CURRENT_RHINO else f"trimmed_rhino{rhino_version}.3dm",
+    base = "trimmed_nurbs" if nurbs else "trimmed"
+    fname = f"{base}.3dm" if rhino_version == CURRENT_RHINO else f"{base}_rhino{rhino_version}.3dm"
+    return FileResponse(send, filename=fname,
                         media_type="application/octet-stream", headers=headers,
                         background=BackgroundTask(shutil.rmtree, tmp, True))

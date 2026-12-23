@@ -4,7 +4,7 @@ written as a STEP file, which Rhino / MatrixGold open as closed polysurfaces.
 The .3dm writer (rhino3dm) can store existing polysurfaces but cannot build new trimmed ones, so the modelled result
 cannot go back into the .3dm as NURBS. STEP carries the same surfaces without that limit."""
 from __future__ import annotations
-import logging
+import time
 import numpy as np
 import rhino3dm
 import trimesh
@@ -26,8 +26,9 @@ from OCP.GProp import GProp_GProps
 from OCP.ShapeFix import ShapeFix_Solid
 
 from . import tessellate
+from .logging_setup import get_logger
 
-log = logging.getLogger("prong-trimmer")
+log = get_logger()
 
 
 def _volume(shape) -> float:
@@ -37,7 +38,9 @@ def _volume(shape) -> float:
 
 
 def to_solid(brep: rhino3dm.Brep):
-    """(shape, is closed valid solid). An open or broken polysurface comes back as the sewn surfaces it has."""
+    """(shape, is closed valid solid). An open or broken polysurface comes back as the sewn surfaces it has.
+    Runs ShapeFix_Shape when a closed Rhino solid fails OpenCascade's initial BRepCheck."""
+    from OCP.ShapeFix import ShapeFix_Shape
     shape = tessellate.brep_to_shape(brep)
     shells = []
     ex = TopExp_Explorer(shape, TopAbs_SHELL)
@@ -46,16 +49,35 @@ def to_solid(brep: rhino3dm.Brep):
         ex.Next()
     if len(shells) != 1 or not BRep_Tool.IsClosed_s(shells[0]):
         return shape, False
-    solid = BRepBuilderAPI_MakeSolid(shells[0]).Solid()
+    raw_solid = BRepBuilderAPI_MakeSolid(shells[0]).Solid()
+    if _volume(raw_solid) < 0:
+        raw_solid = TopoDS.Solid(raw_solid.Reversed())
+    solid = raw_solid
     fix = ShapeFix_Solid(solid)
     fix.Perform()
     if fix.Solid().ShapeType() == TopAbs_SOLID:
         solid = TopoDS.Solid(fix.Solid())
     if _volume(solid) < 0:
         solid = TopoDS.Solid(solid.Reversed())
-    if not BRepCheck_Analyzer(solid).IsValid():
-        return shape, False
-    return solid, True
+    if BRepCheck_Analyzer(solid).IsValid():
+        return solid, True
+    # Try ShapeFix_Shape directly on both the raw solid and the ShapeFix_Solid result (the former rescues
+    # cases where ShapeFix_Solid slightly disturbs tolerances — e.g. [36] and [47] on real rings).
+    for cand in (raw_solid, solid):
+        try:
+            fx = ShapeFix_Shape(cand)
+            fx.SetPrecision(1e-3)
+            fx.SetMaxTolerance(1e-2)
+            fx.Perform()
+            fixed = fx.Shape()
+            if _solid_count(fixed) == 1:
+                if _volume(fixed) < 0:
+                    fixed = fixed.Reversed()
+                if BRepCheck_Analyzer(fixed).IsValid():
+                    return fixed, True
+        except Exception:
+            pass
+    return shape, False
 
 
 def _trsf(M) -> gp_Trsf:
@@ -500,13 +522,17 @@ def _work_job(job):
     """Worker: rebuild one object of the file as an exact solid in mm, then trim / extend / dome it.
     Shapes cannot cross processes, so the result goes through a .brep file."""
     from OCP.BRepTools import BRepTools
-    path, index, scale, spec, roundness, out = job
+    from .logging_setup import configure_logging
+    wlog = configure_logging()
+    path, index, scale, spec, roundness, finish, out = job
+    t0 = time.time()
     try:
         if _W.get("path") != path:
             _W["path"], _W["model"] = path, rhino3dm.File3dm.Read(path)
         b = _as_brep(_W["model"].Objects[index].Geometry)
         s, closed = to_solid(b)
         if not closed:
+            wlog.warning("[nurbs-work] obj=%s not a closed solid; skipped", index)
             return index, None
         s = transformed(s, np.diag([scale, scale, scale, 1.0]))
         notes = []
@@ -518,33 +544,35 @@ def _work_job(job):
             o, n, cap, depth = spec["plane"]
             s, note = trim_dome(s, cap, depth, o, n, roundness)
             notes.append(note)
-            if note == "domed":                              # clean round stem + smooth ball, like a hand-finished prong
+            # Only rebuild into a full tangent ball when user asked for a domed (not flush/low-roundness) finish
+            if note == "domed" and finish != "flush" and roundness >= 0.45:
                 try:
                     WHY.clear()
                     s, did = smooth_tip(s, o, n)
                     notes += ["smooth"] * did or ["kept"]
                     notes += ["why:" + w[:70] for w in WHY if not w.startswith(("cut", "fuse"))]
                 except Exception as e:
-                    log.warning("smooth tip failed on object %s: %s", index, e)
+                    wlog.warning("[nurbs-work] smooth tip failed on obj=%s: %s", index, e)
         if spec.get("beads"):
             s, k, m = dome_beads(s, spec["beads"], roundness)
             notes.append(f"beads:{k}")
             notes.append(f"rims:{m}")
         BRepTools.Write_s(s, out)
+        wlog.info("[nurbs-work] obj=%s done in %.2fs notes=%s", index, time.time() - t0, notes)
         return index, notes
     except Exception as e:
-        log.warning("NURBS work failed on object %s: %s", index, e)
+        wlog.warning("[nurbs-work] obj=%s FAILED after %.2fs: %s", index, time.time() - t0, e)
         return index, None
 
 
-def _run_work(input_path, scale, specs, roundness, tmp):
+def _run_work(input_path, scale, specs, roundness, tmp, finish="dome"):
     """{object index -> (shape, notes)}. Cut in parallel when memory allows (an exact dome takes 5-25 s per part)."""
     import os
     from concurrent.futures import ProcessPoolExecutor
     from OCP.BRepTools import BRepTools
     from OCP.TopoDS import TopoDS_Shape
     from .resources import worker_count
-    jobs = [(input_path, i, scale, sp, roundness, os.path.join(tmp, f"{i}.brep")) for i, sp in specs.items()]
+    jobs = [(input_path, i, scale, sp, roundness, finish, os.path.join(tmp, f"{i}.brep")) for i, sp in specs.items()]
     if not jobs:
         return {}
     w = max(1, min(worker_count(), len(jobs)))
@@ -593,70 +621,213 @@ def _sound(shape) -> bool:
     return _solid_count(shape) == 1 and (BRepCheck_Analyzer(shape).IsValid() or _writable(shape))
 
 
-def _fillet_join(op, r, vr, radius):
-    """Round the seam where two fused parts meet, so one flows into the other. The seam of a prong lying against a
-    head is many edge pieces, some only hundredths of a mm long, and the fillet fails on those: so it is tried on
-    all of them, then on the longer ones only, at two radii. Returns the filleted solid or None."""
-    from OCP.BRepFilletAPI import BRepFilletAPI_MakeFillet
+def _fillet_join(op, r, vr, radius, check_writable: bool = False):
+    """Round the seam where two fused parts meet using the resilient fillet->quasi-angular->partial->chamfer ladder.
+    Caps retries on high-edge-count seams so messy rings stay fast. Returns (new_solid, kind) or (None, None)."""
+    from . import nurbs_polish as npol
     from OCP.BRepAdaptor import BRepAdaptor_Curve
     from OCP.GCPnts import GCPnts_AbscissaPoint
     try:
         edges = [TopoDS.Edge(e) for e in op.SectionEdges()]
+        if not edges:
+            return None, None
         lens = [GCPnts_AbscissaPoint.Length_s(BRepAdaptor_Curve(e)) for e in edges]
     except Exception:
-        return None
+        return None, None
+    heavy = len(edges) > 60
+    min_lens = (0.08, 0.25) if heavy else (0.0, 0.12)
+    radii = (radius, radius * 0.6)
+    chamfers = (min(0.04, radius * 0.5),) if heavy else (min(0.05, radius * 0.5), 0.03)
     tried = set()
-    for min_len in (0.0, 0.15, 0.5):
+    for min_len in min_lens:
         sel = [e for e, L in zip(edges, lens) if L >= min_len]
         if not sel or len(sel) in tried:
             continue
         tried.add(len(sel))
-        for k in (1.0, 0.6):                                   # never below ~0.05 mm: tiny radii crash the kernel
-            try:
-                mk = BRepFilletAPI_MakeFillet(r)
-                for e in sel:
-                    mk.Add(float(radius * k), e)
-                mk.Build()
-                if not mk.IsDone():
-                    continue
-                f = mk.Shape()
-                vf = _volume(f)
-                if _solid_count(f) == 1 and vr * 0.99 <= vf <= vr * 1.08 and _writable(f):
-                    return f
-            except Exception:
+        cand, cnt, kind = npol.fillet_edges(
+            r, vr, sel, radii=radii, chamfer_dists=chamfers,
+            allow_partial=not heavy, lo_ratio=0.985, hi_ratio=1.08, check_valid=True,
+        )
+        if cand is not None:
+            if check_writable and not _writable(cand):
                 continue
-    return None
+            return cand, kind
+    return None, None
+
+
+def _save_state(out_dir, groups, merged, stats, skipped_fillets, skipped_fuse=()):
+    import json
+    import os
+    from OCP.BRepTools import BRepTools
+    meta = {"members": [], "merged": merged, "stats": stats,
+            "skipped": sorted(skipped_fillets), "skipped_fuse": sorted(skipped_fuse)}
+    for n, (sh, members) in enumerate(groups):
+        p = os.path.join(out_dir, f"grp_{n}.brep")
+        BRepTools.Write_s(sh, p + ".tmp")
+        os.replace(p + ".tmp", p)
+        meta["members"].append(members)
+    with open(os.path.join(out_dir, "state.json.tmp"), "w") as fh:
+        json.dump(meta, fh)
+    os.replace(os.path.join(out_dir, "state.json.tmp"), os.path.join(out_dir, "state.json"))
 
 
 def _blend_job(args):
-    """Runs in its own process (a fillet can crash the geometry kernel): fuse the saved parts, write the results."""
+    """Runs in its own process with per-step checkpointing so a single OCCT crash or hang never wipes out prior work
+    and never retries the exact same hanging pair twice."""
     import json
     import os
     from OCP.BRepTools import BRepTools
     from OCP.TopoDS import TopoDS_Shape
-    paths, seed_flags, fillet, out = args
+    from . import nurbs_polish as npol
+    from .logging_setup import configure_logging
+    blog = configure_logging()
+    paths, seed_flags, fillet, out, resume = args
     shapes = []
     for f in paths:
         sh = TopoDS_Shape()
         BRepTools.Read_s(sh, f, BRep_Builder())
         shapes.append(sh)
-    st = {}
-    fused, merged, members = _fuse_all(shapes, seeds=[x for x, k in zip(shapes, seed_flags) if k], fillet=fillet, stats=st)
-    pos = {id(x): n for n, x in enumerate(shapes)}
-    for n, f in enumerate(fused):
-        BRepTools.Write_s(f, os.path.join(out, f"fused_{n}.brep"))
-    with open(os.path.join(out, "result.json"), "w") as fh:
-        json.dump({"members": [[pos[id(m)] for m in ms] for ms in members], "merged": merged, "stats": st}, fh)
+    vols = [_volume(s) for s in shapes]
+    blog.info("[nurbs-blend] worker start parts=%d resume=%s fillet=%.3f", len(shapes), resume, fillet)
+    # Resume from last checkpoint if a previous worker crashed or timed out on a specific join/fillet
+    if resume and os.path.exists(os.path.join(out, "state.json")):
+        with open(os.path.join(out, "state.json")) as fh:
+            meta = json.load(fh)
+        groups = []
+        for n, m_ids in enumerate(meta["members"]):
+            sh = TopoDS_Shape()
+            BRepTools.Read_s(sh, os.path.join(out, f"grp_{n}.brep"), BRep_Builder())
+            groups.append([sh, _volume(sh), _bbox(sh), list(m_ids)])
+        placed = {i for _, _, _, ms in groups for i in ms}
+        merged = meta["merged"]
+        stats = meta["stats"]
+        skipped = set(meta.get("skipped", []))
+        skipped_fuse = set(meta.get("skipped_fuse", []))
+        pending = [i for i in range(len(shapes)) if i not in placed]
+        blog.info("[nurbs-blend] resumed groups=%d merged=%d pending=%d skipped_fuse=%d skipped_fillet=%d",
+                  len(groups), merged, len(pending), len(skipped_fuse), len(skipped))
+    else:
+        groups, merged, stats, skipped, skipped_fuse = [], 0, {}, set(), set()
+        seed_set = None if not any(seed_flags) else {i for i, k in enumerate(seed_flags) if k}
+        pending = sorted(range(len(shapes)), key=lambda i: (0 if seed_set is None or i not in seed_set else 1, vols[i]))
+    # Multi-pass greedy merge: fuse smaller overlapping solids first (faster in OCCT), and repeat until no more
+    # overlapping groups/parts merge.
+    def _try_fuse(a_sh, a_v, a_ids, b_sh, b_v, b_idx, b_ids):
+        pair_key = f"{min(a_ids[0], b_idx)}-{max(a_ids[0], b_idx)}"
+        if pair_key in skipped_fuse:
+            return None
+        # Checkpoint before BRepAlgoAPI_Fuse too so a hanging boolean is skipped on resume instead of retried forever
+        _save_state(out, [(x[0], x[3]) for x in groups], merged, stats, skipped, skipped_fuse | {pair_key})
+        t_f = time.time()
+        blog.info("[nurbs-blend] fusing grp(%d parts, v=%.2f) + part[%s] (v=%.2f) ...", len(a_ids), a_v, b_idx, b_v)
+        op = BRepAlgoAPI_Fuse(a_sh, b_sh)
+        op.SetFuzzyValue(1e-4)
+        op.SetRunParallel(True)
+        op.SetUseOBB(True)
+        op.Build()
+        dt_f = time.time() - t_f
+        if not op.IsDone():
+            blog.info("[nurbs-blend]   fuse FAILED in %.2fs (pair=%s)", dt_f, pair_key)
+            return None
+        r = op.Shape()
+        vr = _volume(r)
+        if vr < max(a_v, b_v) * 0.995 or vr > a_v + b_v + 1e-4:
+            blog.info("[nurbs-blend]   fuse rejected (vol=%.2f, expect [%.2f..%.2f]) in %.2fs", vr, max(a_v, b_v) * 0.995, a_v + b_v, dt_f)
+            return None
+        sc = _solid_count(r)
+        if sc != 1 or not BRepCheck_Analyzer(r).IsValid():
+            blog.info("[nurbs-blend]   fuse rejected (solids=%d, pair=%s) in %.2fs", sc, pair_key, dt_f)
+            return None
+        blog.info("[nurbs-blend]   fuse OK in %.2fs (vol=%.2f)", dt_f, vr)
+        if fillet > 0 and pair_key not in skipped:
+            _save_state(out, [(x[0], x[3]) for x in groups], merged, stats, skipped | {pair_key}, skipped_fuse)
+            t_fl = time.time()
+            f_res, f_kind = _fillet_join(op, r, vr, fillet)
+            if f_res is not None:
+                r, vr = f_res, _volume(f_res)
+                kname = "filleted" if f_kind == "fillet" else "chamfered"
+                stats[kname] = stats.get(kname, 0) + 1
+                blog.info("[nurbs-blend]   join %s in %.2fs (pair=%s)", kname, time.time() - t_fl, pair_key)
+            else:
+                stats["sharp"] = stats.get("sharp", 0) + 1
+                blog.info("[nurbs-blend]   join stayed SHARP in %.2fs (pair=%s)", time.time() - t_fl, pair_key)
+        elif fillet > 0:
+            stats["sharp"] = stats.get("sharp", 0) + 1
+        return r, vr, a_ids + b_ids
+
+    changed = True
+    while pending and changed:
+        changed = False
+        still = []
+        for idx in pending:
+            s, v, bs = shapes[idx], vols[idx], _bbox(shapes[idx])
+            bs.SetGap(0.015)
+            done = False
+            for g in groups:
+                if g[2].IsOut(bs):
+                    continue
+                try:
+                    res = _try_fuse(g[0], g[1], g[3], s, v, idx, [idx])
+                    if res is None:
+                        continue
+                    g[0], g[1], g[3] = res[0], res[1], res[2]
+                    g[2] = _bbox(g[0])
+                    merged += 1
+                    done = changed = True
+                    _save_state(out, [(x[0], x[3]) for x in groups], merged, stats, skipped, skipped_fuse)
+                    break
+                except Exception as e:
+                    log.warning("NURBS join step failed on part %s: %s", idx, e)
+            if not done:
+                still.append(idx)
+        pending = still
+        if not changed and pending:
+            first = pending.pop(0)
+            groups.append([shapes[first], vols[first], _bbox(shapes[first]), [first]])
+            _save_state(out, [(x[0], x[3]) for x in groups], merged, stats, skipped, skipped_fuse)
+            changed = True
+    # Merge overlapping groups created when bridge pieces arrived later (smallest pairs first)
+    g_changed = True
+    while len(groups) > 1 and g_changed:
+        g_changed = False
+        groups.sort(key=lambda x: x[1])
+        for i in range(len(groups)):
+            bi = groups[i][2]; bi.SetGap(0.015)
+            for j in range(i + 1, len(groups)):
+                if bi.IsOut(groups[j][2]):
+                    continue
+                try:
+                    res = _try_fuse(groups[j][0], groups[j][1], groups[j][3],
+                                    groups[i][0], groups[i][1], groups[i][3][0], groups[i][3])
+                    if res is None:
+                        continue
+                    groups[j][0], groups[j][1], groups[j][3] = res[0], res[1], res[2]
+                    groups[j][2] = _bbox(groups[j][0])
+                    groups.pop(i)
+                    merged += 1
+                    g_changed = True
+                    _save_state(out, [(x[0], x[3]) for x in groups], merged, stats, skipped, skipped_fuse)
+                    break
+                except Exception as e:
+                    log.warning("NURBS group merge failed: %s", e)
+            if g_changed:
+                break
+    # Final unify on each merged component for cleaner faces before finishing passes
+    for g in groups:
+        g[0] = npol.unify(g[0])
+    _save_state(out, [(x[0], x[3]) for x in groups], merged, stats, skipped, skipped_fuse)
+    blog.info("[nurbs-blend] worker finished: groups=%d merged=%d stats=%s", len(groups), merged, stats)
     return True
 
 
-def _blend_isolated(shapes, seed_flags, fillet):
-    """_fuse_all in a child process. Returns (fused shapes, merged, member positions, stats); raises if it fails."""
+def _blend_isolated(shapes, seed_flags, fillet, timeout: float = 90.0, max_total_s: float = 180.0):
+    """_fuse_all in a checkpointed child process: survives OCCT crashes and hard-terminates hangs."""
     import json
+    import multiprocessing as mp
     import os
     import shutil
     import tempfile
-    from concurrent.futures import ProcessPoolExecutor
+    import time
     from OCP.BRepTools import BRepTools
     from OCP.TopoDS import TopoDS_Shape
     tmp = tempfile.mkdtemp()
@@ -665,16 +836,141 @@ def _blend_isolated(shapes, seed_flags, fillet):
         for n, sh in enumerate(shapes):
             paths.append(os.path.join(tmp, f"in_{n}.brep"))
             BRepTools.Write_s(sh, paths[-1])
-        with ProcessPoolExecutor(1) as ex:
-            ex.submit(_blend_job, (paths, seed_flags, fillet, tmp)).result()
-        with open(os.path.join(tmp, "result.json")) as fh:
+        crashes = 0
+        resume = False
+        deadline = time.time() + max_total_s
+        for _ in range(len(shapes) + 2):
+            left = deadline - time.time()
+            if left <= 5:
+                break
+            p = mp.Process(target=_blend_job, args=((paths, seed_flags, fillet, tmp, resume),))
+            p.start()
+            p.join(timeout=min(timeout, left))
+            if p.is_alive():
+                p.terminate()
+                p.join(timeout=5)
+                if p.is_alive():
+                    p.kill()
+                    p.join(timeout=5)
+                crashes += 1
+                resume = True
+                log.warning("blend worker timed out after %.0fs; resuming from checkpoint (%d)", timeout, crashes)
+            elif p.exitcode != 0:
+                crashes += 1
+                resume = True
+                log.warning("blend worker crashed (exit=%s); resuming from checkpoint (%d)", p.exitcode, crashes)
+            else:
+                break
+            if crashes >= 5 or not os.path.exists(os.path.join(tmp, "state.json")):
+                if os.path.exists(os.path.join(tmp, "state.json")):
+                    break
+                raise RuntimeError(f"blend worker failed after {crashes} attempts")
+        with open(os.path.join(tmp, "state.json")) as fh:
             res = json.load(fh)
+        if crashes:
+            res["stats"]["worker_crashes_recovered"] = crashes
         fused = []
         for n in range(len(res["members"])):
             sh = TopoDS_Shape()
-            BRepTools.Read_s(sh, os.path.join(tmp, f"fused_{n}.brep"), BRep_Builder())
+            BRepTools.Read_s(sh, os.path.join(tmp, f"grp_{n}.brep"), BRep_Builder())
             fused.append(sh)
+        # Include any solids not yet placed into groups (if worker stopped early after repeated hangs)
+        placed = {k for ms in res["members"] for k in ms}
+        for k in range(len(shapes)):
+            if k not in placed:
+                fused.append(shapes[k])
+                res["members"].append([k])
         return fused, res["merged"], res["members"], res["stats"]
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _polish_job(args):
+    """Isolated worker for bore cleanup, gem-retainer trim/round, and convex edge/rim softening."""
+    import json
+    import os
+    from OCP.BRepTools import BRepTools
+    from OCP.TopoDS import TopoDS_Shape
+    from . import geometry_engine as ge, nurbs_polish as npol
+    from .logging_setup import configure_logging
+    plog = configure_logging()
+    in_path, out_path, meta_path, frames_raw, opts = args
+    t0 = time.time()
+    sh = TopoDS_Shape()
+    BRepTools.Read_s(sh, in_path, BRep_Builder())
+    frames = [ge.GemFrame(np.array(f["c"]), np.array(f["n"]), f["th"], f["gh"], f["r"], 0.0, f.get("cd", 30.0)) for f in frames_raw]
+    cur = sh
+    stats = {}
+    bores = []
+    if opts.get("clean_bores"):
+        ts = time.time()
+        plog.info("[nurbs-polish] clean_azur_bores start (gems=%d)", len(frames))
+        cur, bs, bores = npol.clean_azur_bores(cur, frames)
+        stats["bores"] = bs
+        BRepTools.Write_s(cur, out_path)
+        plog.info("[nurbs-polish] clean_azur_bores done in %.2fs: %s", time.time() - ts, bs)
+    if opts.get("trim_retainers"):
+        ts = time.time()
+        plog.info("[nurbs-polish] trim_and_round_retainers start")
+        cur, rs = npol.trim_and_round_retainers(cur, frames, roundness=opts.get("roundness", 0.7))
+        stats["retainers"] = rs
+        BRepTools.Write_s(cur, out_path)
+        plog.info("[nurbs-polish] trim_and_round_retainers done in %.2fs: %s", time.time() - ts, rs)
+    if opts.get("soften_edges"):
+        ts = time.time()
+        plog.info("[nurbs-polish] soften_convex_edges start")
+        if not bores and frames:
+            bores = npol.detect_bores(npol._mesh(cur), frames)
+        cur, es = npol.soften_convex_edges(cur, frames, bores)
+        stats["rims"] = es
+        plog.info("[nurbs-polish] soften_convex_edges done in %.2fs: %s", time.time() - ts, es)
+    BRepTools.Write_s(cur, out_path)
+    with open(meta_path, "w") as fh:
+        json.dump(stats, fh)
+    plog.info("[nurbs-polish] worker done in %.2fs", time.time() - t0)
+    return True
+
+
+def _polish_isolated(shape, frames, opts: dict, timeout: float = 90.0):
+    """Run post-merge surgical polish in a child process; hard-terminates hangs and falls back cleanly."""
+    import json
+    import multiprocessing as mp
+    import os
+    import shutil
+    import tempfile
+    from OCP.BRepTools import BRepTools
+    from OCP.TopoDS import TopoDS_Shape
+    if not frames or not any(opts.get(k) for k in ("clean_bores", "trim_retainers", "soften_edges")):
+        return shape, {}
+    tmp = tempfile.mkdtemp()
+    try:
+        in_p, out_p, meta_p = (os.path.join(tmp, n) for n in ("in.brep", "out.brep", "stats.json"))
+        BRepTools.Write_s(shape, in_p)
+        fr_raw = [{"c": f.center.tolist(), "n": f.normal.tolist(), "th": float(f.table_h),
+                   "gh": float(f.girdle_h), "r": float(f.radius), "cd": float(f.crown_deg)} for f in frames]
+        p = mp.Process(target=_polish_job, args=((in_p, out_p, meta_p, fr_raw, opts),))
+        p.start()
+        p.join(timeout=timeout)
+        if p.is_alive():
+            p.terminate()
+            p.join(timeout=5)
+            if p.is_alive():
+                p.kill()
+                p.join(timeout=5)
+            log.warning("NURBS surgical polish timed out after %.0fs; keeping last checkpoint", timeout)
+            if os.path.exists(out_p):
+                res = TopoDS_Shape()
+                if BRepTools.Read_s(res, out_p, BRep_Builder()):
+                    return res, {"timeout": True}
+            return shape, {"timeout": True}
+        res = TopoDS_Shape()
+        if p.exitcode == 0 and BRepTools.Read_s(res, out_p, BRep_Builder()) and os.path.exists(meta_p):
+            with open(meta_p) as fh:
+                return res, json.load(fh)
+        return shape, {"error": f"polish worker exit={p.exitcode}"}
+    except Exception as e:
+        log.warning("NURBS surgical polish failed (%s); keeping merged solid", e)
+        return shape, {"error": str(e)}
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -730,6 +1026,9 @@ def _write_3dm(model, final, path) -> dict:
     nf.Settings.ModelUnitSystem = rhino3dm.UnitSystem.Millimeters
     for k in range(len(model.Layers)):
         nf.Layers.Add(model.Layers[k])
+    for k in range(len(model.Materials)):
+        nf.Materials.Add(model.Materials[k])
+    n_mats = len(nf.Materials)
     res = {"objects": 0, "faces": 0, "invalid": [], "failed": []}
     def add(i, s, strict=False):
         breps = brep3dm.shape_to_breps(s)
@@ -740,7 +1039,10 @@ def _write_3dm(model, final, path) -> dict:
             at = rhino3dm.ObjectAttributes()
             for name in ("Name", "LayerIndex", "ObjectColor", "ColorSource", "MaterialIndex", "MaterialSource"):
                 try:
-                    setattr(at, name, getattr(src, name))
+                    val = getattr(src, name)
+                    if name == "MaterialIndex" and not (0 <= val < n_mats):
+                        continue
+                    setattr(at, name, val)
                 except Exception:
                     pass
             nf.Objects.AddBrep(b, at)
@@ -770,9 +1072,11 @@ def _write_3dm(model, final, path) -> dict:
     return res
 
 
-def export_step(model, scale: float, parts, planes: dict, roundness: float, out_path: str, removed=(), gem_xforms=None,
+def export_step(model, scale: float, parts, planes: dict, roundness: float, out_path: str | None, removed=(), gem_xforms=None,
                 xform=None, mesh_only=(), input_path=None, extend_planes=None, bead_specs=None, join=None,
-                brep_path=None, blend=None, fillet: float = 0.1) -> dict:
+                brep_path=None, blend=None, fillet: float = 0.1, finish: str = "dome",
+                gem_frames=None, clean_bores: bool = False, trim_retainers: bool = False,
+                soften_edges: bool = False, merge_all: bool = False) -> dict:
     """Write every object as exact geometry.
     planes: {object index -> (origin, normal)} prongs to trim; extend_planes: {index -> (origin, normal)} prongs that
     end below their plane and are grown to it; bead_specs: {index -> beads from find_beads}; join: indices of the
@@ -806,10 +1110,14 @@ def export_step(model, scale: float, parts, planes: dict, roundness: float, out_
             specs.setdefault(i, {})["beads"] = spec
     import tempfile, shutil
     tmp = tempfile.mkdtemp()
+    t_ex = time.time()
+    log.info("[nurbs] running %d exact prong/bead job(s)", len(specs))
     try:
-        cut = _run_work(input_path, scale, specs, roundness, tmp) if input_path else {}
+        cut = _run_work(input_path, scale, specs, roundness, tmp, finish=finish) if input_path else {}
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+    log.info("[nurbs] exact prong/bead jobs done in %.2fs (%d/%d succeeded)", time.time() - t_ex, len(cut), len(specs))
+    log.info("[nurbs] converting remaining %d objects to OCCT solids", len(model.Objects))
     to_mm = np.diag([scale, scale, scale, 1.0])
     idefs = {}
     comp = TopoDS_Compound()
@@ -863,7 +1171,7 @@ def export_step(model, scale: float, parts, planes: dict, roundness: float, out_
     if join:
         want = [(i, s) for i, s, closed in items if i in set(join) and closed]
         seeds = None
-        if blend:                                              # prongs flow into the bodies they stand on
+        if blend and not merge_all:                            # legacy prong-only blend mode
             pr = set(blend)
             boxes = {i: _bbox(s) for i, s in want}
             for b in boxes.values():
@@ -879,14 +1187,16 @@ def export_step(model, scale: float, parts, planes: dict, roundness: float, out_
                 _BT.Write_s(s, _os.path.join(_os.environ["NURBS_DUMP"], f"{'prong' if blend and i in set(blend) else 'body'}_{i}.brep"))
             raise SystemExit("dumped")
         if len(want) > 1:
+            t_b = time.time()
+            log.info("[nurbs] merging %d closed metal solids (blend=%s merge_all=%s fillet=%.3f)", len(want), bool(blend), bool(merge_all), fillet)
             try:
                 st = {}
-                if blend:                                      # in a child process; if the fillet kills it, fuse only
-                    flags = [i in pr for i, _ in want]
+                if blend or merge_all:                         # checkpointed child process; merges ALL metal when merge_all=True
+                    flags = [False] * len(want) if merge_all else [i in set(blend or ()) for i, _ in want]
                     try:
                         fused, merged, mpos, st = _blend_isolated([s for _, s in want], flags, fillet)
                     except Exception as e:
-                        log.warning("blend with fillet failed (%s); fusing without it", e)
+                        log.warning("[nurbs] blend with fillet failed (%s); fusing without it", e)
                         fused, merged, mpos, st = _blend_isolated([s for _, s in want], flags, 0.0)
                         st["fillet_crashed"] = True
                     members = [[want[k][1] for k in ms] for ms in mpos]
@@ -897,13 +1207,42 @@ def export_step(model, scale: float, parts, planes: dict, roundness: float, out_
                 items = [t for t in items if t[0] not in joined] + [(owner[id(ms[0])], f, True) for f, ms in zip(fused, members)]
                 alts = {id(f): [(owner[id(m)], m) for m in ms] for f, ms in zip(fused, members) if len(ms) > 1}
                 rep["joined"] = {"parts": len(want), "solids": len(fused), "merged": merged, **st}
+                log.info("[nurbs] merge done in %.2fs: %s", time.time() - t_b, rep["joined"])
             except Exception as e:
+                log.exception("[nurbs] merge FAILED after %.2fs: %s", time.time() - t_b, e)
                 rep["joined"] = {"error": str(e)}
+    # Surgical post-merge finishing (bores, gem retainers, azur rims & sharp convex edges) on closed metal solids
+    polish_opts = {"clean_bores": clean_bores, "trim_retainers": trim_retainers,
+                   "soften_edges": soften_edges, "roundness": roundness}
+    polished = set()
+    if gem_frames and any((clean_bores, trim_retainers, soften_edges)):
+        gem_ids = {p.index for p in parts if p.kind == "GEM"}
+        metal_targets = [i for i, _, cl in items if cl and i not in gem_ids]
+        log.info("[nurbs] surgical polish on %d closed metal solid(s) (opts=%s)", len(metal_targets), polish_opts)
+        p_stats = []
+        new_items = []
+        for idx_pos, (i, s, closed) in enumerate(items):
+            if closed and i not in gem_ids:
+                t_p = time.time()
+                log.info("[nurbs] polish solid obj=%s (%d/%d) ...", i, len(p_stats) + 1, len(metal_targets))
+                ns, ps = _polish_isolated(s, gem_frames, polish_opts)
+                log.info("[nurbs] polish solid obj=%s done in %.2fs: %s", i, time.time() - t_p, ps)
+                if ps:
+                    p_stats.append({"index": i, **ps})
+                    polished.add(i)
+                if ns is not s:
+                    if id(s) in alts:
+                        alts[id(ns)] = alts.pop(id(s))
+                    s = ns
+            new_items.append((i, s, closed))
+        items = new_items
+        if p_stats:
+            rep["polish"] = p_stats
     final = []
     shown = {}                                                 # what the page's Result view draws: the exact result itself
     for i, s, closed in items:
         s0 = s
-        if (i in cut and i not in joined) or id(s0) in alts:     # a blended group is drawn as the one piece it now is
+        if (i in cut and i not in joined) or id(s0) in alts or i in polished:   # a blended/polished group is drawn as-is
             try:
                 BRepMesh_IncrementalMesh(s0, 0.004, False, 0.15, True)
                 m = tessellate._extract(s0)
@@ -928,12 +1267,19 @@ def export_step(model, scale: float, parts, planes: dict, roundness: float, out_
             rep["invalid"].append(i)
     rep["_preview"] = shown
     if brep_path:
+        t_w = time.time()
+        log.info("[nurbs] writing polysurface .3dm (%d objects) -> %s", len(final), brep_path)
         rep["brep3dm"] = _write_3dm(model, final, brep_path)
-    Interface_Static.SetCVal_s("write.step.unit", "MM")
-    Interface_Static.SetCVal_s("write.step.schema", "AP214IS")
-    w = STEPControl_Writer()
-    w.Transfer(comp, STEPControl_AsIs)
-    if int(w.Write(out_path)) != 1:                            # IFSelect_RetDone
-        raise IOError("failed to write STEP")
+        log.info("[nurbs] wrote .3dm in %.2fs: %s", time.time() - t_w, rep["brep3dm"])
+    if out_path:
+        t_s = time.time()
+        log.info("[nurbs] writing STEP -> %s", out_path)
+        Interface_Static.SetCVal_s("write.step.unit", "MM")
+        Interface_Static.SetCVal_s("write.step.schema", "AP214IS")
+        w = STEPControl_Writer()
+        w.Transfer(comp, STEPControl_AsIs)
+        if int(w.Write(out_path)) != 1:                        # IFSelect_RetDone
+            raise IOError("failed to write STEP")
+        log.info("[nurbs] wrote STEP in %.2fs", time.time() - t_s)
     return rep
 

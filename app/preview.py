@@ -74,8 +74,8 @@ def _suggest(model, parts, ana) -> dict:
     why["lay_flat"] = "rests the ring on Z = 0"
     stones = {}
     order = sorted(med, key=lambda k: -med[k])
-    for rank, k in enumerate(order):                 # sizes from the hand-finished Ring V2: stones ~6.5 % larger
-        stones[k] = {"scale": 106.5 if rank == 0 else 106.3, "anchor": "culet" if rank == 0 else "table",
+    for rank, k in enumerate(order):                 # default to 100% (no silent stone resizing on arbitrary rings)
+        stones[k] = {"scale": 100, "anchor": "culet" if rank == 0 else "table",
                      "diameter_mm": round(2 * med[k], 2), "count": len(radii[k])}
     return {"boxes": boxes, "why": why, "stones": stones, "curves": curves}
 

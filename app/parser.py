@@ -4,9 +4,13 @@ from dataclasses import dataclass, field
 import hashlib
 import os
 import re
+import time
 import numpy as np
 import rhino3dm
 import trimesh
+from .logging_setup import get_logger
+
+log = get_logger()
 
 GEM_KW = ("gem", "diamond", "stone", "round", "princess", "oval", "emerald", "pear",
           "marquise", "baguette", "brilliant", "cut")
@@ -267,20 +271,27 @@ def _disk_save(sha: str, cache: dict) -> None:
 
 
 def load(path: str):
+    t0 = time.time()
     with open(path, "rb") as fh:
         sha = hashlib.sha1(fh.read()).hexdigest()
     model = rhino3dm.File3dm.Read(path)
     if model is None:
         raise ValueError("Could not read .3dm file")
     scale = mm_per_unit(model)
-    if sha not in _CACHE:
+    mem_hit = sha in _CACHE
+    if not mem_hit:
         while len(_CACHE) >= _CACHE_MAX:
             _CACHE.pop(next(iter(_CACHE)))
         _CACHE[sha] = {}
     cache = _CACHE[sha]
+    disk_hit = False
     if not cache:
         _disk_load(sha, cache)
+        disk_hit = bool(cache)
     n_before = len(cache)
+    log.info("[parser] load %s | objs=%d scale=%.4g cache=%s (%d cached)",
+             os.path.basename(path), len(model.Objects), scale,
+             "mem" if mem_hit else ("disk" if disk_hit else "miss"), n_before)
     _prewarm(path, model, cache)
     parts: list[Part] = []
     for i in range(len(model.Objects)):
@@ -302,6 +313,8 @@ def load(path: str):
     if len(cache) != n_before:
         _disk_save(sha, cache)
     classify(parts)
+    counts = {k: sum(1 for p in parts if p.kind == k) for k in ("GEM", "PRONG", "STATIC", "HIDDEN")}
+    log.info("[parser] done in %.2fs | %s", time.time() - t0, counts)
     return model, parts, scale
 
 

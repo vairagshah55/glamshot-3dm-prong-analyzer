@@ -283,7 +283,7 @@ button:focus-visible{outline:2px solid var(--gold-500);outline-offset:2px}
 <div class="opts">
 <label class="opt"><input type="checkbox" name="round_beads" value="true"> Dome the beads of micro settings</label>
 <label class="opt"><input type="checkbox" name="extend" value="true"> Extend short prongs up to the height</label>
-<label class="opt"><input type="checkbox" name="blend" value="true"> Blend prongs into the head (rounded join, hand-finished look)</label>
+<label class="opt"><input type="checkbox" name="blend" value="true"> Merge &amp; polish all metal (fillets, bores, retainers, rims)</label>
 <label class="opt"><input type="checkbox" name="join_metal" value="true"> Join all metal into one mesh</label>
 <label class="opt" style="margin-left:20px"><input type="checkbox" name="keep_prongs" value="true"> but keep prongs as separate objects</label>
 <label class="opt"><input type="checkbox" name="lay_flat" value="true"> Lay ring down as it rests on a table (Z = 0)</label>
@@ -1021,7 +1021,8 @@ $("f").onsubmit = async e => {
     if (nb && nb.error) extra += `NURBS file could not be written: ${nb.error}\n`;
     else if (nb) extra += `NURBS file: ${nb.solids} closed polysurface(s)` + (nb.open ? `, ${nb.open} open` : "") + `; ${nb.domed} prong(s) domed, ${nb.flat} cut flat`
       + (nb.extended ? `, ${nb.extended} prong(s) extended` : "") + (nb.beads || nb.rim_edges ? `, bead tops rounded (${nb.beads} domes, ${nb.rim_edges} rim edges)` : "")
-      + (nb.joined && nb.joined.parts ? `, ${nb.joined.parts} metal parts fused into ${nb.joined.solids} solid(s)` : "")
+      + (nb.joined && nb.joined.parts ? `, ${nb.joined.parts} metal parts fused into ${nb.joined.solids} solid(s)` + ((nb.joined.filleted || nb.joined.chamfered) ? ` (${nb.joined.filleted||0} filleted, ${nb.joined.chamfered||0} chamfered, ${nb.joined.sharp||0} sharp)` : "") : "")
+      + (nb.polish && nb.polish.length ? `, polish: ${nb.polish.reduce((s,x)=>s+(x.bores?x.bores.cleaned:0),0)} bore(s) cleaned, ${nb.polish.reduce((s,x)=>s+(x.retainers?x.retainers.trimmed:0),0)} retainer(s) trimmed, ${nb.polish.reduce((s,x)=>s+(x.retainers?(x.retainers.rounded_edges+x.retainers.chamfered_edges):0),0)} retainer edge(s), ${nb.polish.reduce((s,x)=>s+(x.rims?(x.rims.rim_filleted+x.rims.rim_chamfered+x.rims.outer_filleted+x.rims.outer_chamfered):0),0)} rim/outer edge(s)` : "")
       + (nb.joined && nb.joined.error ? `, join failed (${nb.joined.error}); parts stay separate` : "")
       + (nb.failed.length ? `. ${nb.failed.length} part(s) kept with original surfaces (${nb.failed.map(i => "#"+i).join(", ")})` : "")
       + (nb.invalid && nb.invalid.length ? `. Check ${nb.invalid.length} solid(s) after import (#${nb.invalid.join(", #")})` : "")

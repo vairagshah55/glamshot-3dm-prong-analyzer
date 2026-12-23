@@ -1,13 +1,14 @@
 """End-to-end orchestration: parse -> gem frames -> trim/polish prongs -> export."""
 from __future__ import annotations
-import logging
+import time
 import numpy as np
 import rhino3dm
 import trimesh
 from . import parser, geometry_engine as ge, trimmer, exporter, extend as ext
+from .logging_setup import get_logger
 from .resources import worker_count
 
-log = logging.getLogger("prong-trimmer")
+log = get_logger()
 PARALLEL_MIN_JOBS = 8
 QUALITY = {"fast": (0.10, 6), "standard": (0.06, 8), "high": (0.035, 14)}   # tip mesh edge (mm), smoothing passes
 FLUSH_DEG = 15.0      # "flush" head finish: the cut follows the crown slope, this many degrees off the table plane
@@ -118,7 +119,9 @@ def process(input_path: str, output_path: str, prong_height_mm: float,
             finish: str = "dome", quality: str = "high", extend: bool = False, join_metal: bool = False,
             lay_flat: bool = False, drop_curves: bool = False, layer_heights: dict | None = None,
             drop_loose: bool = False, remove=None, layer_scales: dict | None = None, keep_prongs: bool = False, round_beads: bool = False,
-            nurbs_path: str | None = None, nurbs3dm_path: str | None = None, blend: bool = False):
+            nurbs_path: str | None = None, nurbs3dm_path: str | None = None, blend: bool = False,
+            clean_bores: bool | None = None, trim_retainers: bool | None = None,
+            soften_edges: bool | None = None):
     """extend: raise prong / bead tips that end below the requested height up to it.
     join_metal: write all metal as one fused mesh. lay_flat: turn the ring so it rests on Z = 0, finger axis up.
     drop_curves: leave construction curves out of the output.
@@ -130,12 +133,15 @@ def process(input_path: str, output_path: str, prong_height_mm: float,
     round_beads: dome the bead tips of a micro setting (beads modelled as blocks inside a larger body).
     nurbs_path: also write the result as exact NURBS solids to this STEP file (see app/nurbs.py);
     nurbs3dm_path: and / or as a .3dm of real polysurfaces (see app/brep3dm.py)."""
+    t_all = time.time()
+    log.info("[pipeline] 1/7 loading & parsing %s", input_path)
     model, parts, scale = parser.load(input_path)
     is_metal = lambda p: p.kind in ("PRONG", "STATIC") and p.mesh is not None and len(p.mesh.faces)
     gone = {int(i) for i in (remove or [])} & {p.index for p in parts if p.kind in ("PRONG", "STATIC")}
     if drop_loose:
         try:
             gone |= set(ext.loose_parts([p for p in parts if is_metal(p) and p.index not in gone]))
+            log.info("[pipeline] loose-part check: removing %d part(s): %s", len(gone), sorted(gone))
         except Exception as e:
             log.warning("loose-part search failed: %s", e)
     kept_parts = parts
@@ -196,7 +202,10 @@ def process(input_path: str, output_path: str, prong_height_mm: float,
             entry.update(status="untouched", reason=str(e))
 
     # 2) trim + polish (parallel if memory allows)
+    t_stage = time.time()
+    log.info("[pipeline] 2/7 mesh trimming %d prong job(s) (quality=%s, finish=%s)", len(jobs), quality, finish)
     results = _run_jobs(jobs)
+    log.info("[pipeline] mesh trim done in %.2fs", time.time() - t_stage)
 
     # 3) assemble
     replacements, gem_fit, planes = {}, {}, {}
@@ -239,6 +248,8 @@ def process(input_path: str, output_path: str, prong_height_mm: float,
     report["extended"] = report["beads_rounded"] = 0
     ext_planes, bead_specs, mesh_extended = {}, {}, set()      # what the NURBS file repeats on the exact surfaces
     if round_beads:                              # micro setting: block-shaped beads become domed beads
+        t_stage = time.time()
+        log.info("[pipeline] 3/7 rounding micro-setting beads")
         for p in parts:
             if p.kind != "STATIC" or p.mesh is None or not len(p.mesh.faces):
                 continue
@@ -261,7 +272,11 @@ def process(input_path: str, output_path: str, prong_height_mm: float,
                 report["beads_rounded"] += n
                 report["details"].append({"object": p.name or str(p.obj_id), "layer": p.layer, "index": p.index,
                                           "kind": p.kind, "status": "rounded", "stones": n})
+    if round_beads:
+        log.info("[pipeline] bead rounding done in %.2fs (stones=%d)", time.time() - t_stage, report["beads_rounded"])
     if extend:                                   # 4) grow tips that are too short (prongs and beads inside larger bodies)
+        t_stage = time.time()
+        log.info("[pipeline] 4/7 extending short tips")
         for p in parts:
             if p.kind not in ("PRONG", "STATIC") or p.mesh is None or not len(p.mesh.faces):
                 continue
@@ -301,45 +316,68 @@ def process(input_path: str, output_path: str, prong_height_mm: float,
     metal = [p for p in parts if p.kind in ("PRONG", "STATIC") and p.mesh is not None and len(p.mesh.faces)]
     joined = None
     if join_metal and metal:
+        t_stage = time.time()
+        log.info("[pipeline] 5/7 joining %d mesh metal part(s) (keep_prongs=%s)", len(metal), keep_prongs)
         try:
             body = [p for p in metal if not (keep_prongs and p.kind == "PRONG")]
             mesh, fused, loose = ext.join([replacements.get(p.index, p.mesh) for p in body])
             layer = max(body, key=lambda p: float(p.mesh.area)).index
             joined = (mesh, [p.index for p in body], layer)
             report["joined"] = {"parts": len(body), "prongs_kept": len(metal) - len(body), "fused": fused, "appended": loose, "watertight": bool(mesh.is_watertight)}
+            log.info("[pipeline] mesh join done in %.2fs | fused=%d appended=%d watertight=%s", time.time() - t_stage, fused, loose, bool(mesh.is_watertight))
         except Exception as e:                   # failsafe: keep the separate parts
+            log.warning("[pipeline] mesh join failed after %.2fs: %s", time.time() - t_stage, e)
             report["joined"] = {"error": str(e)}
     xform = None
     if lay_flat and metal:
+        t_stage = time.time()
         now = [replacements.get(p.index, p.mesh) for p in metal]
         solid = [(float(m.volume), m.center_mass) for m in now if m.is_watertight and m.volume > 0]
         cm = sum(v * c for v, c in solid) / sum(v for v, _ in solid) if solid else None
         pts = [np.asarray(m.vertices) for m in now] + [np.asarray(g.mesh.vertices) for g in frame_parts]
         xform = ext.lay_flat_matrix(np.vstack(pts), cm)
         report["lay_flat"] = True
-    nurbs_path = nurbs_path or (nurbs3dm_path and nurbs3dm_path + ".step")
-    model_nurbs = rhino3dm.File3dm.Read(input_path) if nurbs_path else None   # export() below edits `model` in place
+        log.info("[pipeline] lay_flat computed in %.2fs", time.time() - t_stage)
+    run_nurbs = bool(nurbs_path or nurbs3dm_path)
+    model_nurbs = rhino3dm.File3dm.Read(input_path) if run_nurbs else None   # export() below edits `model` in place
+    t_stage = time.time()
+    log.info("[pipeline] 6/7 exporting mesh .3dm -> %s", output_path)
     report["curves_removed"] = exporter.export(model, replacements, scale, output_path, joined=joined,
                                                xform=xform, drop_curves=drop_curves, remove=removed,
                                                gem_xforms=gem_x)
-    if nurbs_path:
+    log.info("[pipeline] mesh .3dm exported in %.2fs (curves_removed=%d)", time.time() - t_stage, report["curves_removed"])
+    if run_nurbs:
+        t_stage = time.time()
         try:
             from . import nurbs
             only_mesh = sorted(mesh_extended)
+            do_bores = blend if clean_bores is None else bool(clean_bores)
+            do_retainers = blend if trim_retainers is None else bool(trim_retainers)
+            do_soften = blend if soften_edges is None else bool(soften_edges)
+            log.info("[pipeline] 7/7 starting NURBS pipeline (blend=%s merge_all=%s bores=%s retainers=%s soften=%s step=%s)",
+                     blend, bool(blend), do_bores, do_retainers, do_soften, bool(nurbs_path))
             report["nurbs"] = nurbs.export_step(model_nurbs, scale, parts, planes, tip_roundness, nurbs_path,
                                                 removed=set(removed), gem_xforms=gem_x, xform=xform, mesh_only=only_mesh,
                                                 input_path=input_path, extend_planes=ext_planes, bead_specs=bead_specs,
-                                                # prongs are fused into the body they stand on, with a rounded join
-                                                # (hand-finished look); every other metal part stays separate
+                                                # blend merges ALL closed metal (prongs + collets + struts + shanks) with
+                                                # resilient fillet/chamfer joins, bore cleanup, retainer trim & rim softening
                                                 join=[p.index for p in metal] if blend else None,
                                                 blend=[p.index for p in metal if p.kind == "PRONG"] if blend else None,
-                                                brep_path=nurbs3dm_path)
+                                                brep_path=nurbs3dm_path, finish=finish,
+                                                gem_frames=frames, clean_bores=do_bores,
+                                                trim_retainers=do_retainers, soften_edges=do_soften,
+                                                merge_all=bool(blend))
+            log.info("[pipeline] NURBS done in %.2fs | solids=%s open=%s joined=%s",
+                     time.time() - t_stage, report["nurbs"].get("solids"), report["nurbs"].get("open"), report["nurbs"].get("joined"))
         except Exception as e:                   # the mesh result is still good: report, do not fail
+            log.exception("[pipeline] NURBS failed after %.2fs: %s", time.time() - t_stage, e)
             report["nurbs"] = {"error": str(e)}
-    shown = report["nurbs"].pop("_preview", {}) if nurbs_path and isinstance(report.get("nurbs"), dict) else {}
+    shown = report["nurbs"].pop("_preview", {}) if run_nurbs and isinstance(report.get("nurbs"), dict) else {}
     if with_parts and shown:                     # the Result view shows the NURBS result itself (what is downloaded)
         replacements = {**replacements, **shown}
     parts = kept_parts                           # the caller's preview still knows every object
     if with_parts and gem_x:                     # the preview shows the resized stones too
         replacements = {**replacements, **{p.index: p.mesh for p in parts if p.index in gem_x}}
+    log.info("[pipeline] ALL DONE in %.2fs | trimmed=%d untouched=%d extended=%d beads=%d",
+             time.time() - t_all, report["trimmed"], report["untouched"], report["extended"], report["beads_rounded"])
     return (report, parts, replacements) if with_parts else report

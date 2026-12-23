@@ -150,10 +150,12 @@ def _surface(face):
             try:
                 from OCP.GeomConvert import GeomConvert_ApproxSurface
                 from OCP.GeomAbs import GeomAbs_C2
-                ap = GeomConvert_ApproxSurface(ts, 1e-7, GeomAbs_C2, GeomAbs_C2, 9, 9, 60, 1)
-                if ap.HasResult() and ap.MaxError() < 2e-6:
-                    bs = ap.Surface()
-                    _collapse_poles(bs)
+                for tol_a, max_seg in ((1e-7, 60), (1e-6, 100)):
+                    ap = GeomConvert_ApproxSurface(ts, tol_a, GeomAbs_C2, GeomAbs_C2, 9, 9, max_seg, 1)
+                    if ap.HasResult() and ap.MaxError() < max(2e-6, tol_a * 10):
+                        bs = ap.Surface()
+                        _collapse_poles(bs)
+                        break
             except Exception:
                 bs = None
         if bs is None:
@@ -210,16 +212,37 @@ def _cover(bs, pts, du, dv):
     from OCP.GeomLib import GeomLib
     changed = False
     for _ in range(2):
+        step_changed = False
         u0, u1, v0, v1 = bs.Bounds()
         x, y = pts[:, 0] + du, pts[:, 1] + dv
         for need, in_u, after in ((u0 - x.min(), True, False), (x.max() - u1, True, True),
                                   (v0 - y.min(), False, False), (y.max() - v1, False, True)):
-            if need > 1e-9:
-                GeomLib.ExtendSurfByLength_s(bs, need * 1.5 + 1e-6, 1, in_u, after)
-                changed = True
-        else:
-            continue
+            if need > 1e-7:
+                try:
+                    GeomLib.ExtendSurfByLength_s(bs, need * 1.5 + 1e-6, 1, in_u, after)
+                    changed = step_changed = True
+                except Exception:
+                    pass
+        if not step_changed:
+            break
     return changed
+
+
+def _nearest_bnd_iso(bs2, bnd):
+    """Pick the closest surface boundary iso flag (3=W, 4=S, 5=E, 6=N) for a seam trim."""
+    pts = np.array([[bs2.Value(t).X(), bs2.Value(t).Y()]
+                    for t in np.linspace(bs2.FirstParameter(), bs2.LastParameter(), 11)])
+    u0, u1, v0, v1 = bnd
+    dists = {
+        3: float(np.abs(pts[:, 0] - u0).max()),
+        5: float(np.abs(pts[:, 0] - u1).max()),
+        4: float(np.abs(pts[:, 1] - v0).max()),
+        6: float(np.abs(pts[:, 1] - v1).max()),
+    }
+    iso = min(dists, key=dists.get)
+    axis = "u" if iso in (3, 5) else "v"
+    val = {3: u0, 5: u1, 4: v0, 6: v1}[iso]
+    return iso, axis, val, dists[iso]
 
 
 class _Registry:
@@ -297,6 +320,7 @@ def brep_from_faces(faces, tol_scale=1.0):
     V, E, F = _Registry(), _Registry(), []
     verts = []            # [point, [edge indices], tolerance]
     edges = []            # dict(c3i, vi, ti, f, l)
+    edge_cbs = {}         # edge index -> 3D B-spline curve object (for trim-vs-edge check)
     c3, c2, surfs, trims, loops, faces_out = [], [], [], [], [], []
     for face in faces:
         fF = TopoDS.Face(face.Oriented(TopAbs_FORWARD))
@@ -331,6 +355,14 @@ def brep_from_faces(faces, tol_scale=1.0):
                 a = BRepAdaptor_Curve2d(e, fF)
                 samples.append([[a.Value(t).X(), a.Value(t).Y()] for t in np.linspace(a.FirstParameter(), a.LastParameter(), 9)])
         du, dv = _face_shift(fF, sbs, samples)
+        if samples:
+            all_uv = np.concatenate([np.array(s, float) for s in samples])
+            u0, u1, v0, v1 = sbs.Bounds()
+            x, y = all_uv[:, 0] + du, all_uv[:, 1] + dv
+            # If trims lie noticeably outside the surface box (beyond clamping noise), extend the surface cleanly.
+            if x.min() < u0 - 1e-3 or x.max() > u1 + 1e-3 or y.min() < v0 - 1e-3 or y.max() > v1 + 1e-3:
+                if _cover(sbs, all_uv, du, dv):
+                    surfs[si] = _surf_record(sbs)
         for w, seq in gathered:
             tis = []
             for e in seq:
@@ -373,13 +405,15 @@ def brep_from_faces(faces, tol_scale=1.0):
                                 verts.append([[p.X(), p.Y(), p.Z()], [], BRep_Tool.Tolerance_s(vv)])
                         edges.append({"c3i": len(c3), "vi": evi, "ti": [], "f": ecf, "l": ecl,
                                       "tol": BRep_Tool.Tolerance_s(e)})
+                        edge_cbs[len(edges) - 1] = cbs
                         c3.append(crec)
                         for k in evi:
                             verts[k][1].append(len(edges) - 1)
                 ti = len(trims)
                 trims.append({"c2i": ci2, "ei": ei, "vi": vis, "rev": bool(rev and not deg), "type": 5 if False else 2,
                               "iso": 0, "li": len(loops), "f": f2, "l": l2, "deg": bool(deg), "face": len(F),
-                              "p0": (q0.X(), q0.Y()), "p1": (q1.X(), q1.Y()), "tol": (0.0, 0.0), "bs": pbs, "sbs": sbs})
+                              "p0": (q0.X(), q0.Y()), "p1": (q1.X(), q1.Y()), "tol": (0.0, 0.0),
+                              "bs": pbs, "sbs": sbs, "cbs": None if deg else edge_cbs[ei]})
                 if ei >= 0:
                     edges[ei]["ti"].append(ti)
                 tis.append(ti)
@@ -444,12 +478,40 @@ def brep_from_faces(faces, tol_scale=1.0):
             for ti_ in tis:
                 t = trims[ti_]
                 bs_ = t["bs"]
-                cvs, rat = _poles1(bs_, 2, plain=t["axis"] is not None)
-                c2[t["c2i"]] = _curve_record(2, rat, bs_.Degree() + 1, cvs, _full_knots(bs_.Knots(), bs_.Multiplicities()))
                 u0, u1, v0, v1 = t["sbs"].Bounds()
                 t["iso"] = _iso(bs_, (u0, u1), (v0, v1))
                 t["bnd"] = (u0, u1, v0, v1)
-                del t["bs"], t["sbs"]
+                t["seam_guess"] = _nearest_bnd_iso(bs_, (u0, u1, v0, v1))
+                # Measure actual 3D-edge vs surface(trim2d) discrepancy so openNURBS sees honest tolerances
+                if not t["deg"] and t["cbs"] is not None:
+                    try:
+                        c3b = t["cbs"]
+                        sbs_ = t["sbs"]
+                        ef_, el_ = c3b.FirstParameter(), c3b.LastParameter()
+                        tf_, tl_ = bs_.FirstParameter(), bs_.LastParameter()
+                        if t["rev"]:
+                            ts3 = np.linspace(el_, ef_, 7)
+                        else:
+                            ts3 = np.linspace(ef_, el_, 7)
+                        ts2 = np.linspace(tf_, tl_, 7)
+                        max_d = 0.0
+                        for a3t, a2t in zip(ts3, ts2):
+                            p3 = c3b.Value(float(a3t))
+                            uv = bs_.Value(float(a2t))
+                            ps = sbs_.Value(uv.X(), uv.Y())
+                            d = float(p3.Distance(ps))
+                            if d > max_d:
+                                max_d = d
+                        if max_d > 0.0 and max_d <= 0.05:
+                            t["tol"] = (max_d, max_d)
+                            if t["ei"] >= 0:
+                                edges[t["ei"]]["tol"] = max(edges[t["ei"]]["tol"], max_d)
+                    except Exception:
+                        pass
+                cvs, rat = _poles1(bs_, 2, plain=t["axis"] is not None)
+                c2[t["c2i"]] = _curve_record(2, rat, bs_.Degree() + 1, cvs, _full_knots(bs_.Knots(), bs_.Multiplicities()))
+                t["bs_rec_info"] = (t["axis"] is not None)
+                del t["cbs"], t["sbs"]
             loops.append({"ti": tis, "type": 1 if w.IsSame(outer) else 2, "fi": len(F)})
             loop_ids.append(len(loops) - 1)
         F.append(True)
@@ -458,19 +520,63 @@ def brep_from_faces(faces, tol_scale=1.0):
     for t in trims:
         if t["deg"]:
             t["type"] = 4
+            if t["iso"] not in (3, 4, 5, 6) and t.get("seam_guess") is not None:
+                g_iso, g_ax, g_val, g_dist = t["seam_guess"]
+                if g_dist <= 0.05 and t.get("bs") is not None:
+                    _flatten(t["bs"], g_ax, g_val)
+                    cvs, _ = _poles1(t["bs"], 2, plain=True)
+                    c2[t["c2i"]] = _curve_record(2, False, t["bs"].Degree() + 1, cvs,
+                                                 _full_knots(t["bs"].Knots(), t["bs"].Multiplicities()))
+                t["iso"] = g_iso
             continue
         e = edges[t["ei"]]
         if len(e["ti"]) == 1:
             t["type"] = 1
         elif len(e["ti"]) >= 2 and all(trims[k]["face"] == t["face"] for k in e["ti"]):
             t["type"] = 3
-            if t["iso"] not in (3, 4, 5, 6) and t.get("axis") is not None:      # a seam lies on a surface edge
-                kind, c = t["axis"]
-                lo, hi = t["bnd"][:2] if kind == "u" else t["bnd"][2:]
-                t["iso"] = (3 if abs(c - lo) <= abs(c - hi) else 5) if kind == "u" else (4 if abs(c - lo) <= abs(c - hi) else 6)
+            if t["iso"] not in (3, 4, 5, 6):
+                if t.get("axis") is not None:                            # a seam lies on a surface edge
+                    kind, c = t["axis"]
+                    lo, hi = t["bnd"][:2] if kind == "u" else t["bnd"][2:]
+                    t["iso"] = (3 if abs(c - lo) <= abs(c - hi) else 5) if kind == "u" else (4 if abs(c - lo) <= abs(c - hi) else 6)
+                elif t.get("seam_guess") is not None:
+                    g_iso, g_ax, g_val, g_dist = t["seam_guess"]
+                    if g_dist <= 0.05 and t.get("bs") is not None:
+                        _flatten(t["bs"], g_ax, g_val)
+                        cvs, _ = _poles1(t["bs"], 2, plain=True)
+                        c2[t["c2i"]] = _curve_record(2, False, t["bs"].Degree() + 1, cvs,
+                                                     _full_knots(t["bs"].Knots(), t["bs"].Multiplicities()))
+                        # Keep adjacent trims in the same loop snapped shut after flattening the seam pole
+                        from OCP.gp import gp_Pnt2d
+                        ltis = loops[t["li"]]["ti"]
+                        pos = ltis.index(trims.index(t))
+                        prev_t = trims[ltis[(pos - 1) % len(ltis)]]
+                        next_t = trims[ltis[(pos + 1) % len(ltis)]]
+                        q0 = t["bs"].Value(t["bs"].FirstParameter())
+                        q1 = t["bs"].Value(t["bs"].LastParameter())
+                        if prev_t.get("bs") is not None:
+                            prev_t["bs"].SetPole(prev_t["bs"].NbPoles(), gp_Pnt2d(q0.X(), q0.Y()))
+                            pv, prat = _poles1(prev_t["bs"], 2, plain=prev_t.get("axis") is not None)
+                            c2[prev_t["c2i"]] = _curve_record(2, prat, prev_t["bs"].Degree() + 1, pv,
+                                                              _full_knots(prev_t["bs"].Knots(), prev_t["bs"].Multiplicities()))
+                        if next_t.get("bs") is not None:
+                            next_t["bs"].SetPole(1, gp_Pnt2d(q1.X(), q1.Y()))
+                            nv, nrat = _poles1(next_t["bs"], 2, plain=next_t.get("axis") is not None)
+                            c2[next_t["c2i"]] = _curve_record(2, nrat, next_t["bs"].Degree() + 1, nv,
+                                                              _full_knots(next_t["bs"].Knots(), next_t["bs"].Multiplicities()))
+                    t["iso"] = g_iso
         else:
             t["type"] = 2
-    # vertex tolerances: how far each vertex is from the ends of its edges
+    for t in trims:
+        t.pop("bs", None)
+        t.pop("seam_guess", None)
+        t.pop("bs_rec_info", None)
+    # vertex tolerances: propagate edge tolerances so openNURBS sees consistent end-point tolerance
+    for e in edges:
+        et = min(float(e["tol"]), 0.05)
+        e["tol"] = et
+        for vi in e["vi"]:
+            verts[vi][2] = max(verts[vi][2], et)
     return _assemble(verts, edges, c2, c3, surfs, trims, loops, faces_out)
 
 
@@ -536,12 +642,38 @@ def _assemble(verts, edges, c2, c3, surfs, trims, loops, faces):
     """Build the Brep; where openNURBS disagrees about an iso flag, take its answer (its message names the right one)."""
     import re
     brep = _assemble_once(verts, edges, c2, c3, surfs, trims, loops, faces)
-    for _ in range(60):
+    for _ in range(120):
         if brep is None or brep.IsValid:
             break
-        m = re.search(r"m_T\[(\d+)\]\.m_iso = (\d+) and it should be (\d+)", brep.IsValidWithLog[1])
-        if not m:
-            break
-        trims[int(m.group(1))]["iso"] = int(m.group(3))
-        brep = _assemble_once(verts, edges, c2, c3, surfs, trims, loops, faces)
+        log_txt = brep.IsValidWithLog[1]
+        m = re.search(r"m_T\[(\d+)\]\.m_iso = (\d+) and it should be (\d+)", log_txt)
+        if m:
+            trims[int(m.group(1))]["iso"] = int(m.group(3))
+            brep = _assemble_once(verts, edges, c2, c3, surfs, trims, loops, faces)
+            continue
+        m_seam = re.search(r"m_T\[(\d+)\]\.m_type = ON_BrepTrim::seam but m_iso is not N/E/W/S_iso", log_txt)
+        if not m_seam:
+            m_seam = re.search(r"brep\.m_T\[(\d+)\] trim is not valid\.\s*trim\.m_type = singular but trim\.m_iso != N/S/E/W_iso", log_txt)
+        if m_seam:
+            ti = int(m_seam.group(1))
+            t = trims[ti]
+            if t["iso"] in (3, 4, 5, 6):
+                break
+            t["iso"] = 3
+            brep = _assemble_once(verts, edges, c2, c3, surfs, trims, loops, faces)
+            continue
+        m_dist = re.search(r"Distance from (?:start|end) of ON_Brep\.m_T\[(\d+)\] to 3d edge is ([0-9.eE+-]+)", log_txt)
+        if m_dist:
+            ti, d = int(m_dist.group(1)), float(m_dist.group(2))
+            t = trims[ti]
+            if 0 < d <= 0.05 and max(t["tol"]) < d * 1.1:
+                nt = d * 1.15
+                t["tol"] = (nt, nt)
+                if t["ei"] >= 0:
+                    edges[t["ei"]]["tol"] = max(edges[t["ei"]]["tol"], nt)
+                    for vi in edges[t["ei"]]["vi"]:
+                        verts[vi][2] = max(verts[vi][2], nt)
+                brep = _assemble_once(verts, edges, c2, c3, surfs, trims, loops, faces)
+                continue
+        break
     return brep
