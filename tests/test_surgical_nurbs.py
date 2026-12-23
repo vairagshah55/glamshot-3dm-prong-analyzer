@@ -257,3 +257,79 @@ def test_surface_polish_reports_exact_band_voxels():
     assert sm.is_watertight and stats["exact_band_voxels"] > 0
 
 
+def test_thin_strands_removes_hair_wire_keeps_prong():
+    from types import SimpleNamespace
+    from app import extend as ext
+    prong = trimesh.creation.cylinder(radius=0.35, height=3.0, sections=24)
+    hair = trimesh.creation.cylinder(radius=0.02, height=2.0, sections=16)  # 0.04 mm diameter stray wire
+    hair.apply_transform(trimesh.transformations.rotation_matrix(np.pi / 2, [0, 1, 0]))
+    parts = [
+        SimpleNamespace(index=10, kind="PRONG", layer="Heads", mesh=prong),
+        SimpleNamespace(index=11, kind="STATIC", layer="Metal", mesh=hair),
+    ]
+    assert ext.thin_strands(parts) == [11]
+
+
+def test_groove_preserving_smooth_retains_narrow_slit_depth():
+    from app import surface_polish as sp
+    # Two blocks separated by a 0.14 mm narrow vertical slit along X=0
+    left = trimesh.creation.box([1.0, 1.5, 1.5]); left.apply_translation([-0.57, 0.0, 0.0])
+    right = trimesh.creation.box([1.0, 1.5, 1.5]); right.apply_translation([0.57, 0.0, 0.0])
+    base = trimesh.creation.box([2.14, 1.5, 0.6]); base.apply_translation([0.0, 0.0, -0.75])
+    import manifold3d as m3d
+    from app import trimmer
+    fused = m3d.Manifold.batch_boolean([trimmer._to_manifold(m) for m in (left, right, base)], m3d.OpType.Add)
+    raw = trimmer._from_manifold(fused)
+    vx = 0.035
+    lo, hi = raw.bounds[0] - 0.3, raw.bounds[1] + 0.3
+    dims = np.ceil((hi - lo) / vx).astype(int) + 1
+    occ = sp._rasterize_occ(raw, lo, dims, vx)
+    sdf_raw = sp._vtk_edt(~occ, vx) - sp._vtk_edt(occ, vx)
+    sp._refine_narrow_band_exact_sdf(sdf_raw, occ, raw, lo, vx, 0.20)
+    from scipy import ndimage
+    sdf_global = ndimage.gaussian_filter(sdf_raw, sigma=0.078 / vx, mode="nearest")
+    sdf_gp = sp._groove_preserving_smooth(sdf_raw, vx, sigma_mm=0.078, groove_sigma_mm=0.022)
+    # Sample inside the middle of the narrow air slit (x=0, y=0, z=0.0): positive = open air (unfilled)
+    ix = int(round((0.0 - lo[0]) / vx))
+    iy = int(round((0.0 - lo[1]) / vx))
+    iz = int(round((0.0 - lo[2]) / vx))
+    assert sdf_gp[iz, iy, ix] > sdf_global[iz, iy, ix] + 0.015, (sdf_gp[iz, iy, ix], sdf_global[iz, iy, ix])
+
+
+def test_strip_thin_bridges_removes_fused_wire_and_keeps_thick_prongs():
+    from app import surface_polish as sp
+    import manifold3d as m3d
+    from app import trimmer
+    p1 = trimesh.creation.cylinder(radius=0.35, height=2.5, sections=24); p1.apply_translation([-0.9, 0, 0])
+    p2 = trimesh.creation.cylinder(radius=0.35, height=2.5, sections=24); p2.apply_translation([0.9, 0, 0])
+    wire = trimesh.creation.cylinder(radius=0.03, height=1.8, sections=16)
+    wire.apply_transform(trimesh.transformations.rotation_matrix(np.pi / 2, [0, 1, 0]))
+    fused = m3d.Manifold.batch_boolean([trimmer._to_manifold(m) for m in (p1, p2, wire)], m3d.OpType.Add)
+    raw = trimmer._from_manifold(fused)
+    vx = 0.035
+    lo, hi = raw.bounds[0] - 0.25, raw.bounds[1] + 0.25
+    dims = np.ceil((hi - lo) / vx).astype(int) + 1
+    occ = sp._rasterize_occ(raw, lo, dims, vx)
+    cleaned = sp._strip_thin_bridges(occ, vx)
+    ix_mid = int(round((0.0 - lo[0]) / vx))
+    ix_p1 = int(round((-0.9 - lo[0]) / vx))
+    iy = int(round((0.0 - lo[1]) / vx))
+    iz = int(round((0.0 - lo[2]) / vx))
+    assert not cleaned[iz, iy, ix_mid], "thin bridge wire should be stripped"
+    assert cleaned[iz, iy, ix_p1], "thick prong core must stay intact"
+
+
+def test_static_meshes_protects_standalone_prongs_from_retainer_trim():
+    from app import surface_polish as sp
+    g = make_gem()
+    g.apply_scale(0.83 / GIRDLE_R)
+    fr = ge.analyze_gem(g)
+    gz = float(fr.center[2] + fr.girdle_h)
+    # Small-stone ring with tall standalone prong (no STATIC castle wall): must keep full height!
+    prong = trimesh.creation.box([0.35, 0.35, 1.0])
+    prong.apply_translation([0.85, 0.0, gz - 0.25])  # top at gz + 0.25
+    sm, stats = sp.unify_and_smooth([prong], [fr], voxel=0.06, sigma_mm=0.05, static_meshes=[], max_faces=20000)
+    assert stats["retainers_trimmed"] == 0, stats
+
+
+

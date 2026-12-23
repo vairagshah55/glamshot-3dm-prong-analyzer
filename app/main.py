@@ -147,7 +147,7 @@ def api_process(file: UploadFile = File(...), prong_height_mm: float = Form(...)
                 finish: str = Form("dome"), quality: str = Form("high"),
                 extend: bool = Form(False), join_metal: bool = Form(False), lay_flat: bool = Form(False),
                 drop_curves: bool = Form(False), layer_heights: str = Form(""),
-                drop_loose: bool = Form(False), remove: str = Form(""),
+                drop_loose: bool = Form(False), drop_thin_strands: bool = Form(False), remove: str = Form(""),
                 layer_scales: str = Form(""), keep_prongs: bool = Form(False), round_beads: bool = Form(False),
                 nurbs: bool = Form(False), blend: bool = Form(False),
                 clean_bores: bool | None = Form(None), trim_retainers: bool | None = Form(None),
@@ -165,15 +165,15 @@ def api_process(file: UploadFile = File(...), prong_height_mm: float = Form(...)
         src = _save_upload(file, tmp)
         log.info(
             "[api/process:%s] start file=%s (%.2f MB) h=%s mode=%s finish=%s round=%.2f q=%s "
-            "extend=%s join_metal=%s keep_prongs=%s round_beads=%s lay_flat=%s drop_curves=%s drop_loose=%s "
+            "extend=%s join_metal=%s keep_prongs=%s round_beads=%s lay_flat=%s drop_curves=%s drop_loose=%s drop_thin=%s "
             "nurbs=%s blend=%s clean_bores=%s trim_retainers=%s soften_edges=%s rhino=%d",
             job[:8], file.filename, os.path.getsize(src) / 1e6, prong_height_mm, mode, finish, tip_roundness, quality,
-            extend, join_metal, keep_prongs, round_beads, lay_flat, drop_curves, drop_loose,
+            extend, join_metal, keep_prongs, round_beads, lay_flat, drop_curves, drop_loose, drop_thin_strands,
             nurbs, blend, clean_bores, trim_retainers, soften_edges, rhino_version,
         )
         report, parts, repl = process(src, dst, prong_height_mm, tip_roundness, mode, with_parts=True, finish=finish, quality=quality, extend=extend,
                          join_metal=join_metal, lay_flat=lay_flat, drop_curves=drop_curves, layer_heights=lh,
-                         drop_loose=drop_loose, remove=_indices(remove),
+                         drop_loose=drop_loose, drop_thin_strands=drop_thin_strands, remove=_indices(remove),
                          layer_scales=ls, keep_prongs=keep_prongs, round_beads=round_beads,
                          nurbs_path=os.path.join(tmp, "out.step") if nurbs else None,
                          nurbs3dm_path=os.path.join(tmp, "out_nurbs.3dm") if nurbs else None, blend=blend,
@@ -292,7 +292,7 @@ def process_3dm(file: UploadFile = File(...), prong_height_mm: float = Form(...)
                 finish: str = Form("dome"), quality: str = Form("high"),
                 extend: bool = Form(False), join_metal: bool = Form(False), lay_flat: bool = Form(False),
                 drop_curves: bool = Form(False), layer_heights: str = Form(""),
-                drop_loose: bool = Form(False), remove: str = Form(""),
+                drop_loose: bool = Form(False), drop_thin_strands: bool = Form(False), remove: str = Form(""),
                 layer_scales: str = Form(""), keep_prongs: bool = Form(False), round_beads: bool = Form(False),
                 nurbs: bool = Form(False), blend: bool = Form(False),
                 clean_bores: bool | None = Form(None), trim_retainers: bool | None = Form(None),
@@ -309,11 +309,11 @@ def process_3dm(file: UploadFile = File(...), prong_height_mm: float = Form(...)
     t0 = time.time()
     try:
         src = _save_upload(file, tmp)
-        log.info("[process-3dm] start file=%s (%.2f MB) h=%s mode=%s nurbs=%s blend=%s rhino=%d",
-                 file.filename, os.path.getsize(src) / 1e6, prong_height_mm, mode, nurbs, blend, rhino_version)
+        log.info("[process-3dm] start file=%s (%.2f MB) h=%s mode=%s nurbs=%s blend=%s drop_thin=%s rhino=%d",
+                 file.filename, os.path.getsize(src) / 1e6, prong_height_mm, mode, nurbs, blend, drop_thin_strands, rhino_version)
         report = process(src, dst, prong_height_mm, tip_roundness, mode, finish=finish, quality=quality, extend=extend,
                          join_metal=join_metal, lay_flat=lay_flat, drop_curves=drop_curves, layer_heights=lh,
-                         drop_loose=drop_loose, remove=_indices(remove),
+                         drop_loose=drop_loose, drop_thin_strands=drop_thin_strands, remove=_indices(remove),
                          layer_scales=ls, keep_prongs=keep_prongs, round_beads=round_beads,
                          nurbs_path=None, nurbs3dm_path=nurbs_dst, blend=blend,
                          clean_bores=clean_bores, trim_retainers=trim_retainers, soften_edges=soften_edges,

@@ -273,3 +273,37 @@ def loose_parts(parts, gap_mm: float = 0.1, max_share: float = 0.05) -> list:
     main = max(area, key=area.get)
     return [p.index for i, p in enumerate(parts)
             if find(i) != main and area[find(i)] < max_share * area[main] and p.kind != "PRONG"]
+
+
+def thin_strands(parts, max_thickness_mm: float = 0.10, max_vol_mm3: float = 0.05) -> list:
+    """Indices of ultra-thin stray CAD wires / hair-thin slivers (< ~0.10 mm diameter) that otherwise turn
+    into stubby cones during SDF smoothing. Conservative: never touches real prongs, bezels, or gallery bars."""
+    out = []
+    for p in parts:
+        m = p.mesh
+        if m is None or not len(m.faces):
+            continue
+        try:
+            area = float(m.area)
+            if area <= 1e-9:
+                out.append(p.index)
+                continue
+            if m.is_watertight:
+                vol = abs(float(m.volume))
+                # For a cylinder of diameter d, 4*V/A == d; for a flat sheet of thickness t, 2*V/A == t.
+                if vol < max_vol_mm3 and (4.0 * vol / area) < max_thickness_mm:
+                    out.append(p.index)
+                    continue
+            # Also catch open/non-watertight hair wires via principal extents (e0 <= e1 <= e2)
+            v = np.asarray(m.vertices, float)
+            c = v.mean(0)
+            _, _, vt = np.linalg.svd(v - c, full_matrices=False) if len(v) > 3 else (None, None, np.eye(3))
+            proj = (v - c) @ vt.T
+            extents = np.sort(np.ptp(proj, axis=0))
+            if extents[1] < max_thickness_mm and extents[2] > 3.0 * max(extents[1], 1e-4):
+                out.append(p.index)
+            elif extents[0] < 0.03 and area < 0.3:
+                out.append(p.index)
+        except Exception:
+            continue
+    return out

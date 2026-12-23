@@ -289,6 +289,7 @@ button:focus-visible{outline:2px solid var(--gold-500);outline-offset:2px}
 <label class="opt"><input type="checkbox" name="lay_flat" value="true"> Lay ring down as it rests on a table (Z = 0)</label>
 <label class="opt"><input type="checkbox" name="drop_curves" value="true"> Remove loose curves</label>
 <label class="opt"><input type="checkbox" name="drop_loose" value="true"> Remove loose pieces (not attached to the ring)</label>
+<label class="opt"><input type="checkbox" name="drop_thin_strands" value="true"> Remove ultra-thin strands / hair wires (&lt; 0.10 mm)</label>
 <input type="hidden" name="nurbs" value="true">
 <div id="rmBox" class="opt" style="display:none"></div>
 <input type="hidden" name="remove" id="rmList">
@@ -908,7 +909,7 @@ $("useRec").onclick = () => { if(!ANA) return;
 
 $("preset").onclick = () => {
   const f = $("f");
-  f.mode.value = "above_table"; f.prong_height_mm.value = 0.05; f.finish.value = "dome";
+  f.mode.value = "above_table"; f.prong_height_mm.value = 0.01; f.tip_roundness.value = 0.8; f.finish.value = "dome";
   for (const n of ["round_beads","extend","blend","join_metal","keep_prongs","lay_flat","drop_curves","drop_loose"]) f[n].checked = true;
   updateLive();
 };
@@ -1025,6 +1026,7 @@ $("f").onsubmit = async e => {
     if (rep.lay_flat) extra += "Ring laid down on Z = 0 in the file (this view keeps the original position).\n";
     if (rep.stones_resized) extra += `Resized ${rep.stones_resized} stone(s).\n`;
     if (rep.removed && rep.removed.length) extra += `Removed ${rep.removed.length} part(s): ${rep.removed.map(i => "#"+i).join(", ")}.\n`;
+    if (rep.thin_strands_removed && rep.thin_strands_removed.length) extra += `Removed ${rep.thin_strands_removed.length} ultra-thin strand(s): ${rep.thin_strands_removed.map(i => "#"+i).join(", ")}.\n`;
     if (rep.curves_removed) extra += `Removed ${rep.curves_removed} loose curve(s).\n`;
     if (rep.rhino_version && rep.rhino_version.version !== 7) {
       extra += `Saved as a Rhino ${rep.rhino_version.version} file` + (rep.rhino_version.problems.length

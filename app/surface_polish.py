@@ -188,6 +188,50 @@ def _refine_narrow_band_exact_sdf(sdf: np.ndarray, occ: np.ndarray, mesh: trimes
     return int(len(idx))
 
 
+def _groove_preserving_smooth(sdf_raw: np.ndarray, voxel: float, sigma_mm: float,
+                              groove_sigma_mm: float = 0.022) -> np.ndarray:
+    """Smooth convex tips, sharp outer edges, and wide structural seams (full `sigma_mm`) while preserving
+    deep narrow ridges/grooves/divider slits (only gentle `groove_sigma_mm` rounding at the bottom).
+
+    Uses the smoothed SDF gradient magnitude |∇ G(sdf_raw)|: flat walls (~1.0), convex tips (sdf_full >= sdf_mild),
+    and wide 90° structural joins (~0.75-0.99) keep full filleting, whereas opposing walls across a narrow
+    air gap cancel gradients (< 0.74) so filling metal is suppressed cleanly for any jewelry geometry.
+    """
+    sdf_full = ndimage.gaussian_filter(sdf_raw, sigma=max(sigma_mm / voxel, 0.7), mode="nearest")
+    if groove_sigma_mm <= 0 or groove_sigma_mm >= sigma_mm:
+        return sdf_full
+    sdf_mild = ndimage.gaussian_filter(sdf_raw, sigma=max(groove_sigma_mm / voxel, 0.35), mode="nearest")
+    sdf_g = ndimage.gaussian_filter(sdf_raw, sigma=max(0.052 / voxel, 0.6), mode="nearest")
+    gz, gy, gx = np.gradient(sdf_g, voxel)
+    del sdf_g
+    g_mag = np.sqrt(gx * gx + gy * gy + gz * gz)
+    del gx, gy, gz
+    w = np.clip((0.74 - g_mag) / 0.22, 0.0, 1.0).astype(np.float32)
+    del g_mag
+    # Dilate slightly so the groove bottom and inner side walls stay crisp, then feather C1 smoothly
+    w = np.maximum(w, ndimage.maximum_filter(w, size=3))
+    w = np.clip(ndimage.gaussian_filter(w, sigma=max(0.03 / voxel, 0.4), mode="nearest"), 0.0, 1.0)
+    fill = np.maximum(sdf_mild - sdf_full, 0.0)
+    del sdf_mild
+    sdf_full += w * fill
+    del w, fill
+    return sdf_full
+
+
+def _strip_thin_bridges(occ: np.ndarray, voxel: float, min_thickness_mm: float = 0.11) -> np.ndarray:
+    """Euclidean morphological opening removing fused hair-thin wire strands (< min_thickness_mm thick)
+    so SDF voxelization never turns a stray bridge wire into stubby cones."""
+    r = 0.5 * float(min_thickness_mm)
+    d_in = _vtk_edt(occ, voxel)
+    core = d_in >= r
+    del d_in
+    if not core.any():
+        return occ
+    d_core = _vtk_edt(~core, voxel)
+    del core
+    return occ & (d_core <= r + 0.01)
+
+
 def unify_and_smooth(
     metal_meshes: list[trimesh.Trimesh],
     gem_frames: list,
@@ -196,6 +240,8 @@ def unify_and_smooth(
     sigma_mm: float = 0.078,
     max_faces: int = 360000,
     trim_retainers: bool = True,
+    static_meshes: list[trimesh.Trimesh] | None = None,
+    drop_thin_strands: bool = False,
 ) -> tuple[trimesh.Trimesh, dict]:
     """Merge all metal -> remove overshoots (bores & excess boxy retainers) -> SDF smooth joins/edges/walls
     -> clamp bores & gems -> extract watertight smooth mesh with volume-preserving WindowedSinc polish."""
@@ -232,7 +278,14 @@ def unify_and_smooth(
         cuts.append(cyl.transform(np.hstack([R, origin.reshape(3, 1)])))
     ret_trimmed = 0
     if trim_retainers and gem_frames:
-        rzones = npol._retainer_zones(raw, gem_frames)
+        # Inspect ONLY STATIC bodies when `static_meshes` is passed (even if empty `[]`!) so standalone
+        # round/shared prongs (e.g. eternity bands) are never mistaken for flat boxy castle walls and chopped down.
+        if static_meshes is not None:
+            valid_st = [m for m in static_meshes if m is not None and len(m.faces)]
+            ret_src = trimesh.util.concatenate(valid_st) if valid_st else None
+        else:
+            ret_src = raw
+        rzones = npol._retainer_zones(ret_src, gem_frames) if (ret_src is not None and len(ret_src.faces)) else []
         for z in rzones:
             if not z["trim"]:
                 continue
@@ -257,6 +310,8 @@ def unify_and_smooth(
     vx = _choose_voxel(lo, hi, voxel)
     dims = np.ceil((hi - lo) / vx).astype(int) + 1
     occ = _rasterize_occ(raw, lo, dims, vx)
+    if drop_thin_strands:
+        occ = _strip_thin_bridges(occ, vx)
     # _vtk_edt computes distance from 1-voxels to nearest 0-voxel:
     # outside distance = edt(~occ), inside distance = edt(occ)
     d_out = _vtk_edt(~occ, vx)
@@ -266,12 +321,11 @@ def unify_and_smooth(
     band_mm = max(0.18, 2.5 * sigma_mm)
     exact_vox = _refine_narrow_band_exact_sdf(sdf_raw, occ, raw, lo, vx, band_mm)
     del occ
-    sigma_vox = max(sigma_mm / vx, 0.7)
-    sdf = ndimage.gaussian_filter(sdf_raw, sigma=sigma_vox, mode="nearest")
+    sdf = _groove_preserving_smooth(sdf_raw, vx, sigma_mm, groove_sigma_mm=0.022)
     bores_clamped = _clamp_bores(sdf, bores, lo, dims, vx) if bores else 0
     gems_clamped = _clamp_gems(sdf, sdf_raw, gem_meshes, lo, dims, vx) if gem_meshes else 0
     del sdf_raw
-    log.info("[surface_polish] 3/5 exact-SDF smooth in %.2fs | voxel=%.4fmm dims=%s band=%.2fmm (%d vox) sigma=%.3fmm bores_clamped=%d gems_clamped=%d",
+    log.info("[surface_polish] 3/5 exact-SDF groove-preserving smooth in %.2fs | voxel=%.4fmm dims=%s band=%.2fmm (%d vox) sigma=%.3fmm bores_clamped=%d gems_clamped=%d",
              time.time() - t2, vx, dims.tolist(), band_mm, exact_vox, sigma_mm, bores_clamped, gems_clamped)
 
     # Stage 4: Extract smooth watertight mesh via C++ FlyingEdges3D + volume-preserving WindowedSinc
@@ -290,8 +344,8 @@ def unify_and_smooth(
 
     ws = vtk.vtkWindowedSincPolyDataFilter()
     ws.SetInputConnection(fe.GetOutputPort())
-    ws.SetNumberOfIterations(35)
-    ws.SetPassBand(0.03)
+    ws.SetNumberOfIterations(30)
+    ws.SetPassBand(0.04)
     ws.BoundarySmoothingOff()
     ws.FeatureEdgeSmoothingOff()
     ws.NonManifoldSmoothingOn()

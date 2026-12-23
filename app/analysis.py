@@ -71,21 +71,39 @@ def analyze(parts) -> dict:
     tr = np.array([i["tip_radius"] for i in items if i["tip_radius"] is not None])
     stone_r = float(np.median([f.radius for f in frames]))
     rec_h = 0.30 if stone_r < 1.0 else (0.35 if stone_r < 2.5 else 0.40)
-    # Per-layer recommendations so mixed-size rings (e.g. big sapphires + small white-diamond castle row)
-    # keep big prongs slightly proud of the table without stretching small retainer walls upward.
+    # Per-layer recommendations using geometric prong ownership:
+    # - Stone layers with standalone PRONG tips sitting directly over their crowns get ~1.02 * crown_h
+    #   (+2% above table — holds stones cleanly with full rounded domes without looking overly tall).
+    # - Stone layers held only by STATIC castle/retainer walls get capped ~0.52 * crown_h (min 0.14 mm)
+    #   so boxy diamond walls stay sleek and are never stretched upward.
     by_layer = {}
     for f, lyr in zip(frames, frame_layers):
-        by_layer.setdefault(lyr, []).append(f)
+        by_layer.setdefault(lyr, []).append((f, len(by_layer.get(lyr, []))))
+    prong_verts = [np.asarray(p.mesh.vertices) for p in prongs if p.mesh is not None and len(p.mesh.vertices)]
+    def _gem_has_standalone_prong(fr) -> bool:
+        for v in prong_verts:
+            rel = v - fr.center
+            along = rel @ fr.normal
+            top_a = float(along.max())
+            if top_a - fr.girdle_h <= 0.20:
+                continue
+            top_rel = rel[along >= top_a - 0.10].mean(0)
+            top_along = float(top_rel @ fr.normal)
+            r_top = float(np.linalg.norm(top_rel - top_along * fr.normal))
+            if r_top <= 1.25 * fr.radius:
+                return True
+        return False
     rec_layer_heights = {}
-    if len(by_layer) > 1:
-        med_r = {k: float(np.median([x.radius for x in fl])) for k, fl in by_layer.items()}
-        if max(med_r.values()) / max(min(med_r.values()), 1e-6) > 1.15:
-            for k, fl in by_layer.items():
-                mr = med_r[k]
-                mc = float(np.median([x.table_h - x.girdle_h for x in fl]))
-                rec_layer_heights[k] = round(mc + 0.05, 2) if mr >= 1.1 else round(max(0.14, 0.52 * mc), 2)
+    if len(by_layer) > 1 or stone_r < 1.1:
+        for k in by_layer:
+            fl = [f for f, lyr in zip(frames, frame_layers) if lyr == k]
+            mc = float(np.median([x.table_h - x.girdle_h for x in fl]))
+            has_pr = sum(1 for x in fl if _gem_has_standalone_prong(x)) >= max(1, len(fl) // 2)
+            if len(by_layer) > 1 or (has_pr and float(np.median([x.radius for x in fl])) < 1.1):
+                rec_layer_heights[k] = round(mc * 1.02, 2) if has_pr else round(max(0.14, 0.52 * mc), 2)
     avg_round = float(rd.mean()) if len(rd) else None
-    rec_round = 0.7 if (avg_round is None or avg_round < 0.5) else 0.5
+    # Keep trimmed domes plump and rounded even when the input prongs were already rounded.
+    rec_round = 0.8 if (avg_round is not None and avg_round >= 0.6) else 0.75
 
     def st(a):
         return {"min": round(float(a.min()), 2), "median": round(float(np.median(a)), 2), "max": round(float(a.max()), 2)}

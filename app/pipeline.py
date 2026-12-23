@@ -122,7 +122,7 @@ def process(input_path: str, output_path: str, prong_height_mm: float,
             nurbs_path: str | None = None, nurbs3dm_path: str | None = None, blend: bool = False,
             clean_bores: bool | None = None, trim_retainers: bool | None = None,
             soften_edges: bool | None = None, smooth_metal: bool | None = None,
-            smooth_sigma_mm: float = 0.078):
+            smooth_sigma_mm: float = 0.078, drop_thin_strands: bool = False):
     """extend: raise prong / bead tips that end below the requested height up to it.
     join_metal: write all metal as one fused mesh. lay_flat: turn the ring so it rests on Z = 0, finger axis up.
     drop_curves: leave construction curves out of the output.
@@ -145,6 +145,14 @@ def process(input_path: str, output_path: str, prong_height_mm: float,
             log.info("[pipeline] loose-part check: removing %d part(s): %s", len(gone), sorted(gone))
         except Exception as e:
             log.warning("loose-part search failed: %s", e)
+    thin_removed = []
+    if drop_thin_strands:
+        try:
+            thin_removed = ext.thin_strands([p for p in parts if is_metal(p) and p.index not in gone])
+            gone |= set(thin_removed)
+            log.info("[pipeline] thin-strand check: removing %d part(s): %s", len(thin_removed), sorted(thin_removed))
+        except Exception as e:
+            log.warning("thin-strand search failed: %s", e)
     kept_parts = parts
     gem_x = {}
     for p in parts:                              # resize stones first: every height below is measured on the new stone
@@ -175,7 +183,7 @@ def process(input_path: str, output_path: str, prong_height_mm: float,
         floor = np.array([ge.MIN_ABOVE_GIRDLE_MM - (f.table_h - f.girdle_h) for f in frames])
         prong_height_mm = np.maximum(np.broadcast_to(np.asarray(prong_height_mm, float), floor.shape), floor)
     removed = sorted(gone)
-    report = {"removed": removed, "stones_resized": len(gem_x), "gems": len(frames), "prongs": len(prong_parts), "trimmed": 0, "untouched": 0, "details": [], "heights": {}}
+    report = {"removed": removed, "thin_strands_removed": sorted(thin_removed), "stones_resized": len(gem_x), "gems": len(frames), "prongs": len(prong_parts), "trimmed": 0, "untouched": 0, "details": [], "heights": {}}
 
     gem_pts = {}
     # 1) plan: match each prong to its stone(s) and pick the trim plane; drop the ones that need no work
@@ -340,6 +348,8 @@ def process(input_path: str, output_path: str, prong_height_mm: float,
                 gem_meshes=[g.mesh for g in frame_parts],
                 sigma_mm=float(smooth_sigma_mm),
                 trim_retainers=bool(blend if trim_retainers is None else trim_retainers),
+                static_meshes=[replacements.get(p.index, p.mesh) for p in metal if p.kind == "STATIC"],
+                drop_thin_strands=bool(drop_thin_strands),
             )
             layer = max(metal, key=lambda p: float(p.mesh.area)).index
             members = [p.index for p in metal]

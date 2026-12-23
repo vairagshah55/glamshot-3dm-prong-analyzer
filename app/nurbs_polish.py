@@ -441,9 +441,9 @@ def _retainer_zones(mesh, frames) -> list[dict]:
         h = along - g.girdle_h
         rad = np.linalg.norm(rel - np.outer(along, n), axis=1)
         crown_h = float(g.table_h - g.girdle_h)
-        # Boxy flat-topped metal standing beside the girdle/crown
+        # Boxy flat-topped metal standing beside the girdle/crown (strict 0.96 threshold avoids rounded dome tips)
         ring = (rad > 0.85 * g.radius) & (rad < 1.55 * g.radius)
-        up_flat = ring & (h > 0.05) & (h < crown_h + 0.9) & ((fn @ n) > 0.92)
+        up_flat = ring & (h > 0.05) & (h < crown_h + 0.9) & ((fn @ n) > 0.96)
         if not up_flat.any() or areas[up_flat].sum() < 0.01:
             continue
         cur_top = float(h[up_flat].max())
