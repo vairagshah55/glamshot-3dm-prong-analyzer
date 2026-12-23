@@ -66,6 +66,8 @@ def _suggest(model, parts, ana) -> dict:
     short = [i for i in (ana or {}).get("items", []) if i.get("h_table", 0) < (ana or {}).get("rec_height", 0) - 0.02]
     boxes["extend"] = bool(short) or bool(micro)
     why["extend"] = f"{len(short)} prong(s) end below the recommended height" if short else ("micro beads may be short" if micro else "all prongs reach the height")
+    boxes["blend"] = len(metal) > 1
+    why["blend"] = "merges all metal and smooths seams, bores, retainers, and rims" if len(metal) > 1 else "single metal body"
     boxes["join_metal"] = len(metal) > 1
     why["join_metal"] = f"{len(metal)} metal parts"
     boxes["keep_prongs"] = bool(prongs) and len(metal) > 1
@@ -73,10 +75,14 @@ def _suggest(model, parts, ana) -> dict:
     boxes["lay_flat"] = True
     why["lay_flat"] = "rests the ring on Z = 0"
     stones = {}
+    rec_lh = (ana or {}).get("rec_layer_heights") or {}
     order = sorted(med, key=lambda k: -med[k])
     for rank, k in enumerate(order):                 # default to 100% (no silent stone resizing on arbitrary rings)
-        stones[k] = {"scale": 100, "anchor": "culet" if rank == 0 else "table",
-                     "diameter_mm": round(2 * med[k], 2), "count": len(radii[k])}
+        info = {"scale": 100, "anchor": "culet" if rank == 0 else "table",
+                "diameter_mm": round(2 * med[k], 2), "count": len(radii[k])}
+        if k in rec_lh:
+            info["height_mm"] = rec_lh[k]
+        stones[k] = info
     return {"boxes": boxes, "why": why, "stones": stones, "curves": curves}
 
 

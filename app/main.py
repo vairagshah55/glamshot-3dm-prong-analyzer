@@ -151,7 +151,8 @@ def api_process(file: UploadFile = File(...), prong_height_mm: float = Form(...)
                 layer_scales: str = Form(""), keep_prongs: bool = Form(False), round_beads: bool = Form(False),
                 nurbs: bool = Form(False), blend: bool = Form(False),
                 clean_bores: bool | None = Form(None), trim_retainers: bool | None = Form(None),
-                soften_edges: bool | None = Form(None), rhino_version: int = Form(CURRENT_RHINO)):
+                soften_edges: bool | None = Form(None), smooth_metal: bool | None = Form(None),
+                smooth_sigma_mm: float = Form(0.078), rhino_version: int = Form(CURRENT_RHINO)):
     _validate(prong_height_mm, tip_roundness, mode, finish, quality)
     _check_rhino_version(rhino_version)
     lh = _layer_heights(layer_heights)
@@ -176,7 +177,8 @@ def api_process(file: UploadFile = File(...), prong_height_mm: float = Form(...)
                          layer_scales=ls, keep_prongs=keep_prongs, round_beads=round_beads,
                          nurbs_path=os.path.join(tmp, "out.step") if nurbs else None,
                          nurbs3dm_path=os.path.join(tmp, "out_nurbs.3dm") if nurbs else None, blend=blend,
-                         clean_bores=clean_bores, trim_retainers=trim_retainers, soften_edges=soften_edges)
+                         clean_bores=clean_bores, trim_retainers=trim_retainers, soften_edges=soften_edges,
+                         smooth_metal=smooth_metal, smooth_sigma_mm=smooth_sigma_mm)
         pv = from_parts(parts, repl, only_changed=True)     # the page already has the originals
     except Exception as e:
         log.exception("[api/process:%s] failed after %.2fs: %s", job[:8], time.time() - t0, e)
@@ -294,7 +296,8 @@ def process_3dm(file: UploadFile = File(...), prong_height_mm: float = Form(...)
                 layer_scales: str = Form(""), keep_prongs: bool = Form(False), round_beads: bool = Form(False),
                 nurbs: bool = Form(False), blend: bool = Form(False),
                 clean_bores: bool | None = Form(None), trim_retainers: bool | None = Form(None),
-                soften_edges: bool | None = Form(None), rhino_version: int = Form(CURRENT_RHINO)):
+                soften_edges: bool | None = Form(None), smooth_metal: bool | None = Form(None),
+                smooth_sigma_mm: float = Form(0.078), rhino_version: int = Form(CURRENT_RHINO)):
     """Plain API: upload .3dm, get the trimmed .3dm back (nurbs=true returns editable NURBS polysurfaces)."""
     _validate(prong_height_mm, tip_roundness, mode, finish, quality)
     _check_rhino_version(rhino_version)
@@ -313,7 +316,8 @@ def process_3dm(file: UploadFile = File(...), prong_height_mm: float = Form(...)
                          drop_loose=drop_loose, remove=_indices(remove),
                          layer_scales=ls, keep_prongs=keep_prongs, round_beads=round_beads,
                          nurbs_path=None, nurbs3dm_path=nurbs_dst, blend=blend,
-                         clean_bores=clean_bores, trim_retainers=trim_retainers, soften_edges=soften_edges)
+                         clean_bores=clean_bores, trim_retainers=trim_retainers, soften_edges=soften_edges,
+                         smooth_metal=smooth_metal, smooth_sigma_mm=smooth_sigma_mm)
     except Exception as e:
         log.exception("[process-3dm] failed after %.2fs: %s", time.time() - t0, e)
         shutil.rmtree(tmp, ignore_errors=True)

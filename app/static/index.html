@@ -283,7 +283,7 @@ button:focus-visible{outline:2px solid var(--gold-500);outline-offset:2px}
 <div class="opts">
 <label class="opt"><input type="checkbox" name="round_beads" value="true"> Dome the beads of micro settings</label>
 <label class="opt"><input type="checkbox" name="extend" value="true"> Extend short prongs up to the height</label>
-<label class="opt"><input type="checkbox" name="blend" value="true"> Merge &amp; polish all metal (fillets, bores, retainers, rims)</label>
+<label class="opt"><input type="checkbox" name="blend" value="true" checked> Merge &amp; polish all metal (fillets, bores, retainers, rims)</label>
 <label class="opt"><input type="checkbox" name="join_metal" value="true"> Join all metal into one mesh</label>
 <label class="opt" style="margin-left:20px"><input type="checkbox" name="keep_prongs" value="true"> but keep prongs as separate objects</label>
 <label class="opt"><input type="checkbox" name="lay_flat" value="true"> Lay ring down as it rests on a table (Z = 0)</label>
@@ -354,7 +354,7 @@ button:focus-visible{outline:2px solid var(--gold-500);outline-offset:2px}
 <div id="views">
   <div class="pane"><h3>Original</h3><div class="cv" id="v1"><div class="ph">Choose a .3dm file to preview it</div></div>
     <div class="legend"><i style="background:#dbe9ff"></i>Gems<i style="background:#e8b84a"></i>Metal (prongs &amp; body)</div></div>
-  <div class="pane"><h3>Result <span id="srcTog" title="Mesh = what the trim produced; NURBS = the exact surfaces in the NURBS file (shows fillets and blends)"><button type="button" data-src="mesh" class="on">Mesh</button><button type="button" data-src="nurbs" disabled>NURBS</button></span></h3><div class="cv" id="v2"><div class="ph">The trimmed result appears here</div></div>
+  <div class="pane"><h3>Result <span id="srcTog" title="Mesh (Smooth) = unified bore-cleaned smooth metal solid; NURBS (Editable) = OpenCascade polysurface Brep file"><button type="button" data-src="mesh" class="on">Mesh (Smooth)</button><button type="button" data-src="nurbs" disabled>NURBS (Editable)</button></span></h3><div class="cv" id="v2"><div class="ph">The trimmed result appears here</div></div>
     <div class="legend"><i style="background:#dbe9ff"></i>Gems<i style="background:#e8b84a"></i>Metal (prongs &amp; body)</div></div>
 </div>
 </div>
@@ -908,8 +908,8 @@ $("useRec").onclick = () => { if(!ANA) return;
 
 $("preset").onclick = () => {
   const f = $("f");
-  f.mode.value = "above_table"; f.prong_height_mm.value = 0; f.finish.value = "dome";
-  for (const n of ["round_beads","extend","join_metal","keep_prongs","lay_flat","drop_curves","drop_loose"]) f[n].checked = true;
+  f.mode.value = "above_table"; f.prong_height_mm.value = 0.05; f.finish.value = "dome";
+  for (const n of ["round_beads","extend","blend","join_metal","keep_prongs","lay_flat","drop_curves","drop_loose"]) f[n].checked = true;
   updateLive();
 };
 
@@ -920,13 +920,22 @@ function applySuggest(sg){
   const f = $("f"), lines = [];
   for (const [n, on] of Object.entries(sg.boxes)) { if (f[n]) { f[n].checked = !!on; lines.push((on ? "\u2611 " : "\u2610 ") + sg.why[n]); } }
   const saved = savedLayerValues();
+  let usedLayerHeights = false;
   for (const inp of $("layerHBox").querySelectorAll("input.ls")) {
     const st = sg.stones[inp.dataset.layer]; if (!st) continue;
     const fresh = !inp.value && !saved["ls" + inp.dataset.layer];          // never overwrite what was typed
     const an = $("layerHBox").querySelector(`select.la[data-layer="${CSS.escape(inp.dataset.layer)}"]`);
     if (fresh) { inp.value = st.scale; if (an) an.value = st.anchor; }
-    lines.push(`Stones "${inp.dataset.layer}": ${st.count} x ${st.diameter_mm} mm \u2192 size ${st.scale}%, ${st.anchor === "table" ? "table" : "seat"} fixed`);
+    const lh = $("layerHBox").querySelector(`input.lh[data-layer="${CSS.escape(inp.dataset.layer)}"]`);
+    let htxt = "";
+    if (st.height_mm != null && lh && !lh.value && !saved["lh" + inp.dataset.layer]) {
+      lh.value = st.height_mm;
+      usedLayerHeights = true;
+      htxt = `, height ${st.height_mm} mm above girdle`;
+    }
+    lines.push(`Stones "${inp.dataset.layer}": ${st.count} x ${st.diameter_mm} mm \u2192 size ${st.scale}%, ${st.anchor === "table" ? "table" : "seat"} fixed${htxt}`);
   }
+  if (usedLayerHeights) { f.mode.value = "above_girdle"; updateLive(); }
   syncLayerHeights();
   box.textContent = "Suggested for this file (already applied, change freely):\n" + lines.join("\n");
   box.style.display = "block";
@@ -986,6 +995,7 @@ $("f").onsubmit = async e => {
     const fresh = [];
     for (const o of j.preview.objects) { const it = {id:o.i, name:o.name, layer:o.layer, kind:o.kind, color:o.color, trimmed:o.kind!=="GEM", geo:buildGeometry(o)}; items.set(o.i, it); fresh.push(it); }
     for (const i of (j.report.removed || [])) items.delete(i);
+    for (const i of (j.report.merged_into_preview || [])) items.delete(i);
     if (RESULT_NEW) RESULT_NEW.forEach(disposeIt);
     RESULT_NEW = fresh;
     endLoad();
@@ -1006,9 +1016,12 @@ $("f").onsubmit = async e => {
     let extra = "";
     if (rep.beads_rounded) extra += `Domed the beads around ${rep.beads_rounded} micro-set stone position(s).\n`;
     if (rep.extended) extra += `Extended ${rep.extended} part(s) with short tips up to the height.\n`;
-    if (rep.joined) extra += rep.joined.error ? `Metal could not be joined (${rep.joined.error}); parts kept separate.\n`
+    if (rep.smooth_metal) extra += rep.smooth_metal.error ? `Smooth unified metal failed (${rep.smooth_metal.error}).\n`
+      : `Smooth unified metal: merged ${rep.smooth_metal.fused} part(s) into 1 ${rep.smooth_metal.watertight ? "watertight " : ""}solid, ${rep.smooth_metal.bores_cleaned} bore overshoot(s) cut, ${rep.smooth_metal.retainers_trimmed} retainer(s) trimmed, ${rep.smooth_metal.gems_protected} stone(s) locked (voxel ${rep.smooth_metal.voxel_mm} mm, σ=${rep.smooth_metal.sigma_mm} mm, ${rep.smooth_metal.elapsed_s}s).\n`;
+    if (rep.joined && !rep.smooth_metal) extra += rep.joined.error ? `Metal could not be joined (${rep.joined.error}); parts kept separate.\n`
       : `Joined ${rep.joined.parts} metal parts into one mesh in the file (${rep.joined.fused} fused, ${rep.joined.appended} added as they were)` +
-        (rep.joined.prongs_kept ? `; ${rep.joined.prongs_kept} prongs kept separate.\n` : ".\n");
+        (rep.joined.prongs_kept ? `; ${rep.joined.prongs_kept} prongs kept separate.` : ".") +
+        (!$("f").blend.checked ? " Note: NURBS keeps parts separate unless 'Merge & polish all metal' is ticked." : "") + "\n";
     if (rep.lay_flat) extra += "Ring laid down on Z = 0 in the file (this view keeps the original position).\n";
     if (rep.stones_resized) extra += `Resized ${rep.stones_resized} stone(s).\n`;
     if (rep.removed && rep.removed.length) extra += `Removed ${rep.removed.length} part(s): ${rep.removed.map(i => "#"+i).join(", ")}.\n`;

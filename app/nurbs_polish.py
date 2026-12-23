@@ -369,11 +369,12 @@ def detect_bores(mesh, frames) -> list[dict]:
         mad = float(np.median(np.abs(np.array(sec_med_r) - r_wall)))
         if mad > 0.08 * g.radius:
             continue
-        # Clean cut radius follows the uniform inner bore wall; flag intrusion only when metal dips > 0.045 mm inside
+        # Clean cut radius follows the uniform inner bore wall; flag intrusion when metal dips > 0.020 mm inside
+        # (catches shallow ~0.03 mm prong wedges along collet bores without touching clean circular walls)
         h_top = -0.45
         h_bot = float(np.min(hs_b)) - 0.15
-        intr = sel & (h <= h_top) & (h >= h_bot + 0.15) & (rad < r_inner_med - 0.045)
-        has_intr = bool(intr.any() and areas[intr].sum() > 0.005)
+        intr = sel & (h <= h_top) & (h >= h_bot + 0.15) & (rad < r_inner_med - 0.020)
+        has_intr = bool(intr.any() and areas[intr].sum() > 0.003)
         min_r = float(rad[intr].min()) if has_intr else r_inner_med
         bores.append({
             "gem_idx": gi,
@@ -449,7 +450,12 @@ def _retainer_zones(mesh, frames) -> list[dict]:
         # Ignore already-tall standalone prongs (> crown_h + 0.55) handled by the main prong trimmer
         if cur_top > crown_h + 0.55:
             continue
-        target_h = min(cur_top, crown_h + 0.08)
+        # Trim boxy castle/retainer walls around small stones down gently so they look sleek (not chunky blocks),
+        # while keeping larger stone prongs/domes proud of the table (only trimming genuinely excess walls > crown_h + 0.08).
+        if g.radius < 1.1:
+            target_h = min(cur_top, max(0.14, 0.52 * crown_h))
+        else:
+            target_h = min(cur_top, crown_h + 0.08)
         zones.append({
             "gem_idx": gi,
             "center": np.asarray(g.center, float),
@@ -459,7 +465,7 @@ def _retainer_zones(mesh, frames) -> list[dict]:
             "crown_h": crown_h,
             "cur_top": cur_top,
             "target_h": target_h,
-            "trim": bool(cur_top - target_h > 0.05),
+            "trim": bool(cur_top - target_h > 0.02),
         })
     return zones
 

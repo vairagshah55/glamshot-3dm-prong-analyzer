@@ -155,3 +155,105 @@ def test_process_3dm_supports_nurbs_flag(tmp_path):
     f = rhino3dm.File3dm.Read(str(out))
     breps = [o.Geometry for o in f.Objects if isinstance(o.Geometry, rhino3dm.Brep)]
     assert len(breps) == 4 and all(b.IsValid and b.IsSolid for b in breps)
+
+
+def test_surface_polish_merges_removes_bore_overshoot_and_smooths():
+    from app import surface_polish
+    gem = make_gem()
+    fr = ge.analyze_gem(gem)
+    # Hollow collet + poking prong wedge inside bore + side strut
+    outer = trimesh.creation.cylinder(radius=2.8, height=1.9, sections=48)
+    outer.apply_translation([0, 0, -1.25])
+    inner = trimesh.creation.cylinder(radius=1.5, height=2.2, sections=48)
+    inner.apply_translation([0, 0, -1.25])
+    import manifold3d as m3d
+    from app import trimmer
+    collet = trimmer._from_manifold(trimmer._to_manifold(outer) - trimmer._to_manifold(inner))
+    wedge = trimesh.creation.box([1.8, 0.7, 1.3])
+    wedge.apply_translation([1.9, 0.0, -1.25])  # pokes from x=1.0 into bore (r=1.5)
+    strut = trimesh.creation.box([2.0, 0.7, 0.7])
+    strut.apply_translation([3.4, 0.0, -1.25])
+
+    sm, stats = surface_polish.unify_and_smooth(
+        [collet, wedge, strut], [fr], gem_meshes=[gem], voxel=0.05, sigma_mm=0.075, max_faces=40000
+    )
+    assert stats["fused"] == 3 and stats["bores_detected"] == 1 and stats["bores_cleaned"] == 1, stats
+    assert stats["watertight"] and len(sm.faces) > 1000
+    # Verify the poking wedge inside r < 1.35 at z in [-1.7, -0.7] is gone!
+    v = np.asarray(sm.vertices)
+    r = np.hypot(v[:, 0], v[:, 1])
+    in_bore = (v[:, 2] > -1.7) & (v[:, 2] < -0.7) & (r < 1.35)
+    assert not in_bore.any(), f"metal still poking inside bore: min_r={r[in_bore].min():.3f}"
+
+
+def test_round_beads_protects_lower_wall_from_denting():
+    from app import extend as ext
+    gem = make_gem()
+    fr = ge.analyze_gem(gem)
+    # Wall extending below and above girdle: lower wall vertices (z < -0.05) must NOT move!
+    wall = trimesh.creation.box([0.6, 0.6, 1.2]).subdivide().subdivide()
+    wall.apply_translation([fr.radius + 0.05, 0.0, -0.35])  # z from -0.95 to +0.25
+    v0 = wall.vertices.copy()
+    new, n = ext.round_beads(wall, [fr], [0], gem_pts=np.asarray(gem.vertices))
+    assert n == 1 and new.is_watertight
+    low = v0[:, 2] < -0.05
+    # refine_local only appends vertices inside the upper zone, preserving original indices at [:len(v0)]
+    assert np.allclose(new.vertices[:len(v0)][low], v0[low], atol=1e-6)
+
+
+def test_mixed_stone_rec_layer_heights_and_shallow_bore_detection():
+    from types import SimpleNamespace
+    from app import analysis
+    def _scaled_gem(target_r):
+        g = make_gem()
+        s = target_r / ge.analyze_gem(g).radius
+        g.apply_scale(s)
+        return g
+    # 1) Mixed stone layers: big stones get crown_h + 0.05, small stones get capped 0.52 * crown_h
+    g_big = _scaled_gem(1.25)
+    g_sm = _scaled_gem(0.83)
+    p_big = SimpleNamespace(index=0, kind="GEM", layer="Gem 01", mesh=g_big, name="big", obj_id=0)
+    p_sm = SimpleNamespace(index=1, kind="GEM", layer="Gem 03", mesh=g_sm, name="sm", obj_id=1)
+    pr = trimesh.creation.cylinder(radius=0.3, height=1.8, sections=24)
+    pr.apply_translation([1.3, 0.0, 0.2])
+    p_pr = SimpleNamespace(index=2, kind="PRONG", layer="Metal", mesh=pr, name="p", obj_id=2)
+    a = analysis.analyze([p_big, p_sm, p_pr])
+    assert "Gem 01" in a["rec_layer_heights"] and "Gem 03" in a["rec_layer_heights"]
+    assert a["rec_layer_heights"]["Gem 01"] > a["rec_layer_heights"]["Gem 03"] + 0.2
+
+    # 2) Shallow 0.035 mm bore intrusion is caught (matching real ring collet wedges)
+    fr = ge.analyze_gem(g_big)
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeCylinder, BRepPrimAPI_MakeBox
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut, BRepAlgoAPI_Fuse
+    from OCP.gp import gp_Ax2, gp_Pnt, gp_Dir
+    outer = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(0, 0, fr.girdle_h - 1.8), gp_Dir(0, 0, 1)), 1.05, 1.35).Shape()
+    hole = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(0, 0, fr.girdle_h - 2.0), gp_Dir(0, 0, 1)), 0.62, 1.75).Shape()
+    collet = BRepAlgoAPI_Cut(outer, hole).Shape()
+    wedge = BRepPrimAPI_MakeBox(gp_Pnt(0.585, -0.06, fr.girdle_h - 1.5), gp_Pnt(0.75, 0.06, fr.girdle_h - 1.1)).Shape()
+    bad = BRepAlgoAPI_Fuse(collet, wedge).Shape()
+    bores = npol.detect_bores(npol._mesh(bad), [fr])
+    assert bores and bores[0]["has_intrusion"], bores
+
+
+def test_retainer_zones_trims_small_castle_walls_below_raw_height():
+    g_sm = make_gem()
+    g_sm.apply_scale(0.83 / ge.analyze_gem(g_sm).radius)
+    fr = ge.analyze_gem(g_sm)
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox
+    from OCP.gp import gp_Pnt
+    cr = fr.table_h - fr.girdle_h
+    gz = float(fr.center[2] + fr.girdle_h)
+    w = BRepPrimAPI_MakeBox(gp_Pnt(0.75, -0.2, gz - 0.3), gp_Pnt(1.15, 0.2, gz + 0.72 * cr)).Shape()
+    zones = npol._retainer_zones(npol._mesh(w), [fr])
+    assert zones and zones[0]["trim"] and zones[0]["target_h"] < zones[0]["cur_top"] - 0.02, zones
+
+
+def test_surface_polish_reports_exact_band_voxels():
+    from app import surface_polish
+    a = trimesh.creation.box([2.0, 2.0, 2.0])
+    b = trimesh.creation.box([1.2, 1.2, 2.4])
+    b.apply_translation([0.5, 0.0, 0.0])
+    sm, stats = surface_polish.unify_and_smooth([a, b], [], voxel=0.08, sigma_mm=0.10, max_faces=20000)
+    assert sm.is_watertight and stats["exact_band_voxels"] > 0
+
+

@@ -121,7 +121,8 @@ def process(input_path: str, output_path: str, prong_height_mm: float,
             drop_loose: bool = False, remove=None, layer_scales: dict | None = None, keep_prongs: bool = False, round_beads: bool = False,
             nurbs_path: str | None = None, nurbs3dm_path: str | None = None, blend: bool = False,
             clean_bores: bool | None = None, trim_retainers: bool | None = None,
-            soften_edges: bool | None = None):
+            soften_edges: bool | None = None, smooth_metal: bool | None = None,
+            smooth_sigma_mm: float = 0.078):
     """extend: raise prong / bead tips that end below the requested height up to it.
     join_metal: write all metal as one fused mesh. lay_flat: turn the ring so it rests on Z = 0, finger axis up.
     drop_curves: leave construction curves out of the output.
@@ -257,7 +258,8 @@ def process(input_path: str, output_path: str, prong_height_mm: float,
                 lo, hi = p.mesh.bounds
                 near = [i for i, g in enumerate(frames)
                         if np.linalg.norm(np.maximum(np.maximum(lo - g.center, g.center - hi), 0.0)) <= 1.7 * g.radius]
-                new, n = ext.round_beads(p.mesh, frames, near, edge=max(QUALITY[quality][0], 0.05)) if near else (None, 0)
+                gp = _keep_out(frame_parts, near, gem_pts) if near else None
+                new, n = ext.round_beads(p.mesh, frames, near, edge=max(QUALITY[quality][0], 0.05), gem_pts=gp) if near else (None, 0)
             except Exception as e:
                 log.warning("bead rounding failed on object %s: %s", p.index, e)
                 continue
@@ -277,6 +279,14 @@ def process(input_path: str, output_path: str, prong_height_mm: float,
     if extend:                                   # 4) grow tips that are too short (prongs and beads inside larger bodies)
         t_stage = time.time()
         log.info("[pipeline] 4/7 extending short tips")
+        base_hs = np.broadcast_to(np.asarray(prong_height_mm, float), (len(frames),))
+        # Cap STATIC castle/retainer walls around small stones (< 1.1 mm) so extending short prongs never stretches
+        # boxy diamond walls upward into chunky blocks (while genuinely short beads < 0.14 mm still get lifted).
+        static_hs = np.array([
+            min(ext.target_height(g, float(base_hs[i]), mode), max(0.14, 0.52 * (g.table_h - g.girdle_h)))
+            if g.radius < 1.1 else ext.target_height(g, float(base_hs[i]), mode)
+            for i, g in enumerate(frames)
+        ], float)
         for p in parts:
             if p.kind not in ("PRONG", "STATIC") or p.mesh is None or not len(p.mesh.faces):
                 continue
@@ -286,7 +296,10 @@ def process(input_path: str, output_path: str, prong_height_mm: float,
                 near = [i for i, g in enumerate(frames)
                         if np.linalg.norm(np.maximum(np.maximum(lo - g.center, g.center - hi), 0.0)) <= 1.7 * g.radius]
                 used = {}
-                new, gain = ext.extend_tips(cur, frames, near, prong_height_mm, mode, used=used) if near else (None, 0.0)
+                if p.kind == "STATIC":
+                    new, gain = ext.extend_tips(cur, frames, near, static_hs, "above_girdle", used=used) if near else (None, 0.0)
+                else:
+                    new, gain = ext.extend_tips(cur, frames, near, prong_height_mm, mode, used=used) if near else (None, 0.0)
             except Exception as e:
                 log.warning("extend failed on object %s: %s", p.index, e)
                 continue
@@ -315,14 +328,42 @@ def process(input_path: str, output_path: str, prong_height_mm: float,
 
     metal = [p for p in parts if p.kind in ("PRONG", "STATIC") and p.mesh is not None and len(p.mesh.faces)]
     joined = None
-    if join_metal and metal:
+    do_smooth = blend if smooth_metal is None else bool(smooth_metal)
+    if do_smooth and metal:
+        t_stage = time.time()
+        log.info("[pipeline] 5/7 unifying & smoothing %d metal part(s) (SDF sigma=%.3fmm)", len(metal), smooth_sigma_mm)
+        try:
+            from . import surface_polish
+            sm_mesh, sm_stats = surface_polish.unify_and_smooth(
+                [replacements.get(p.index, p.mesh) for p in metal],
+                frames,
+                gem_meshes=[g.mesh for g in frame_parts],
+                sigma_mm=float(smooth_sigma_mm),
+                trim_retainers=bool(blend if trim_retainers is None else trim_retainers),
+            )
+            layer = max(metal, key=lambda p: float(p.mesh.area)).index
+            members = [p.index for p in metal]
+            joined = (sm_mesh, members, layer)
+            replacements[layer] = sm_mesh
+            report["smooth_metal"] = sm_stats
+            report["merged_into_preview"] = [i for i in members if i != layer]
+            report["joined"] = {"parts": len(metal), "prongs_kept": 0, "fused": sm_stats["fused"],
+                                "appended": sm_stats["loose"], "watertight": sm_stats["watertight"]}
+            log.info("[pipeline] unified smooth metal done in %.2fs | %s", time.time() - t_stage, sm_stats)
+        except Exception as e:
+            log.exception("[pipeline] unified smooth metal failed after %.2fs: %s", time.time() - t_stage, e)
+            report["smooth_metal"] = {"error": str(e)}
+    if joined is None and join_metal and metal:
         t_stage = time.time()
         log.info("[pipeline] 5/7 joining %d mesh metal part(s) (keep_prongs=%s)", len(metal), keep_prongs)
         try:
             body = [p for p in metal if not (keep_prongs and p.kind == "PRONG")]
             mesh, fused, loose = ext.join([replacements.get(p.index, p.mesh) for p in body])
             layer = max(body, key=lambda p: float(p.mesh.area)).index
-            joined = (mesh, [p.index for p in body], layer)
+            members = [p.index for p in body]
+            joined = (mesh, members, layer)
+            replacements[layer] = mesh
+            report["merged_into_preview"] = [i for i in members if i != layer]
             report["joined"] = {"parts": len(body), "prongs_kept": len(metal) - len(body), "fused": fused, "appended": loose, "watertight": bool(mesh.is_watertight)}
             log.info("[pipeline] mesh join done in %.2fs | fused=%d appended=%d watertight=%s", time.time() - t_stage, fused, loose, bool(mesh.is_watertight))
         except Exception as e:                   # failsafe: keep the separate parts
@@ -373,7 +414,8 @@ def process(input_path: str, output_path: str, prong_height_mm: float,
             log.exception("[pipeline] NURBS failed after %.2fs: %s", time.time() - t_stage, e)
             report["nurbs"] = {"error": str(e)}
     shown = report["nurbs"].pop("_preview", {}) if run_nurbs and isinstance(report.get("nurbs"), dict) else {}
-    if with_parts and shown:                     # the Result view shows the NURBS result itself (what is downloaded)
+    # Keep the unified smooth metal mesh intact in the Mesh tab preview (don't clobber it with OCCT partial previews)
+    if with_parts and shown and "smooth_metal" not in report:
         replacements = {**replacements, **shown}
     parts = kept_parts                           # the caller's preview still knows every object
     if with_parts and gem_x:                     # the preview shows the resized stones too

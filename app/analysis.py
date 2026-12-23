@@ -37,10 +37,11 @@ def _tip_shape(mesh: trimesh.Trimesh, n: np.ndarray):
 def analyze(parts) -> dict:
     gems = [p for p in parts if p.kind == "GEM" and p.mesh is not None]
     prongs = [p for p in parts if p.kind == "PRONG" and p.mesh is not None]
-    frames = []
+    frames, frame_layers = [], []
     for g in gems:
         try:
             frames.append(ge.analyze_gem(g.mesh))
+            frame_layers.append(g.layer or "")
         except Exception:
             pass
     items = []
@@ -70,6 +71,19 @@ def analyze(parts) -> dict:
     tr = np.array([i["tip_radius"] for i in items if i["tip_radius"] is not None])
     stone_r = float(np.median([f.radius for f in frames]))
     rec_h = 0.30 if stone_r < 1.0 else (0.35 if stone_r < 2.5 else 0.40)
+    # Per-layer recommendations so mixed-size rings (e.g. big sapphires + small white-diamond castle row)
+    # keep big prongs slightly proud of the table without stretching small retainer walls upward.
+    by_layer = {}
+    for f, lyr in zip(frames, frame_layers):
+        by_layer.setdefault(lyr, []).append(f)
+    rec_layer_heights = {}
+    if len(by_layer) > 1:
+        med_r = {k: float(np.median([x.radius for x in fl])) for k, fl in by_layer.items()}
+        if max(med_r.values()) / max(min(med_r.values()), 1e-6) > 1.15:
+            for k, fl in by_layer.items():
+                mr = med_r[k]
+                mc = float(np.median([x.table_h - x.girdle_h for x in fl]))
+                rec_layer_heights[k] = round(mc + 0.05, 2) if mr >= 1.1 else round(max(0.14, 0.52 * mc), 2)
     avg_round = float(rd.mean()) if len(rd) else None
     rec_round = 0.7 if (avg_round is None or avg_round < 0.5) else 0.5
 
@@ -81,7 +95,8 @@ def analyze(parts) -> dict:
                median_tip_radius=round(float(np.median(tr)), 3) if len(tr) else None,
                stone_radius=round(stone_r, 2),
                rec_height=rec_h, rec_height_range=[round(rec_h - 0.1, 2), round(rec_h + 0.1, 2)],
-               rec_roundness=rec_round)
+               rec_roundness=rec_round,
+               rec_layer_heights=rec_layer_heights)
     tip = "flat-cut" if (avg_round is not None and avg_round < 0.3) else \
         ("slightly rounded" if (avg_round or 0) < 0.6 else "already rounded")
     above = int((hg > rec_h + 0.05).sum())

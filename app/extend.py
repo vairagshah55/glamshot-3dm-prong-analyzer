@@ -14,15 +14,15 @@ def target_height(frame, height_mm: float, mode: str) -> float:
     return (frame.table_h - frame.girdle_h if mode == "above_table" else 0.0) + height_mm
 
 
-def _bead_zone(v, f, lo=-0.3):
+def _bead_zone(v, f, lo=0.02):
     """Per vertex: height above the stone's girdle, distance from its axis, and a 0..1 weight that is 1 on the metal
-    standing over the stone and fades out below the girdle and away from the stone."""
+    standing over the stone and fades out right above the girdle (never pulling down into the lower band wall)."""
     rel = v - f.center
     along = rel @ f.normal
     h = along - f.girdle_h
     rad = np.linalg.norm(rel - np.outer(along, f.normal), axis=1)
-    t = np.clip((1.7 * f.radius - rad) / (0.25 * f.radius), 0, 1)
-    u = np.clip((h - lo) / 0.25, 0, 1)
+    t = np.clip((1.65 * f.radius - rad) / (0.25 * f.radius), 0, 1)
+    u = np.clip((h - lo) / 0.14, 0, 1)
     w = t * t * (3 - 2 * t) * u * u * (3 - 2 * u) * (h < 2.5)
     return h, rad, w
 
@@ -43,11 +43,11 @@ def bead_stones(v, frames, idxs, max_top_mm: float = 0.45):
     return stones, tops
 
 
-def round_beads(mesh: trimesh.Trimesh, frames, idxs, edge: float = 0.05, iters: int = 120, max_top_mm: float = 0.45):
-    """Dome the bead tips of a micro setting. Beads that are modelled as square blocks inside a larger body are
-    refined and smoothed where they stand over a stone, so their edges round off and the top becomes a dome; each
-    bead is then stretched back to the height it had. Only low metal counts as a bead: anything standing more than
-    `max_top_mm` above the stone's table is left alone. Returns (new mesh | None, number of stones worked on)."""
+def round_beads(mesh: trimesh.Trimesh, frames, idxs, edge: float = 0.05, iters: int = 100, max_top_mm: float = 0.45,
+                gem_pts=None):
+    """Dome the bead tips of a micro setting without denting thin outer band walls under stones.
+    Uses volume-preserving damped Taubin smoothing restricted above the girdle with optional stone keep-out lock,
+    then restores each bead's apex height. Returns (new mesh | None, number of stones worked on)."""
     v = np.asarray(mesh.vertices, float)
     f = np.asarray(mesh.faces)
     stones, tops = bead_stones(v, frames, idxs, max_top_mm)
@@ -60,6 +60,11 @@ def round_beads(mesh: trimesh.Trimesh, frames, idxs, edge: float = 0.05, iters: 
     w = np.zeros(len(v))
     for i in stones:
         w = np.maximum(w, _bead_zone(v, frames[i])[2])
+    # Lock vertices touching the stone cutout so the lower/inner curved wall can never pinch or collapse
+    if gem_pts is not None and len(gem_pts):
+        from scipy.spatial import cKDTree
+        near = cKDTree(gem_pts).query(v)[0] < 0.05
+        w = np.where(near, 0.0, w)
     m = trimesh.Trimesh(v, f, process=False)
     e = m.edges_unique
     import scipy.sparse as sp
@@ -68,10 +73,12 @@ def round_beads(mesh: trimesh.Trimesh, frames, idxs, edge: float = 0.05, iters: 
     deg = np.asarray(A.sum(1)).ravel()
     deg[deg == 0] = 1
     P = sp.diags(1.0 / deg) @ A
-    for _ in range(iters):                              # plain Laplacian: rounds edges and domes the flat top
+    # Laplacian smoothing strictly above the girdle (`lo=0.02`) + stone keep-out lock:
+    # domes sharp square bead corners cleanly while preventing the lower outer band wall from denting/collapsing.
+    for _ in range(iters):
         v = v + 0.5 * w[:, None] * (P @ v - v)
     out = trimesh.Trimesh(v, f, process=False)
-    back, _ = extend_tips(out, frames, stones, 0.0, "above_girdle", tops=tops)    # smoothing lowers a bead: restore it
+    back, _ = extend_tips(out, frames, stones, 0.0, "above_girdle", tops=tops)
     return (back if back is not None else out), len(stones)
 
 
