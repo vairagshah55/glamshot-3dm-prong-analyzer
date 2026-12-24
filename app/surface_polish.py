@@ -307,6 +307,11 @@ def _tiled_isosurface(raw: trimesh.Trimesh, lo: np.ndarray, hi: np.ndarray, vx: 
     produces identical vertices on the plane and the tiles weld into one watertight surface.
     The signed distance is clipped to +-clip_mm (the Gaussian only ever needs values near the surface), which is what
     makes the padding finite. No exact-distance refinement: at this voxel size it changes nothing visible."""
+    # Shift the lattice by a fixed fraction of a voxel per axis. CAD models are full of faces on round-number planes
+    # (flat stem ends, flat bottoms); if such a plane lies exactly on a sample plane, whether the samples there count as
+    # inside depends on float rounding of each tile's own origin, the neighbouring tiles disagree, and the seam opens
+    # into a hole. Off the sample planes by a quarter voxel or so, every tile gives the same answer.
+    lo = lo - vx * np.array([0.2713, 0.3719, 0.4241])
     dims = np.ceil((hi - lo) / vx).astype(int) + 1                       # samples per axis (x, y, z)
     n_t = max(8, int(round(tile_mm / vx)))                               # cells per tile edge
     P = int(np.ceil((4.0 * sigma_mm + clip_mm + 0.15) / vx))             # padding in samples: blur support + clip band

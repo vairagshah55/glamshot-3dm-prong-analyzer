@@ -71,10 +71,14 @@ def _quadriflow_worker(args):
     return True
 
 
-def _quad_remesh(tri_mesh: trimesh.Trimesh, target_quads: int, max_input_tris: int = 360000,
+def _quad_remesh(tri_mesh: trimesh.Trimesh, target_quads: int, max_input_tris: int | None = None,
                  timeout: float = 240.0) -> tuple[np.ndarray, np.ndarray]:
-    """Run QuadriFlow (uniform scale, full detail up to 360k tris) in an isolated worker -> (verts, quads)."""
+    """Run QuadriFlow (uniform scale, full detail up to 360k tris) in an isolated worker -> (verts, quads).
+    QuadriFlow's time grows with its input size, so a coarse quad target gets a proportionally coarser input (8
+    triangles per wanted quad, at least 60k, at most 360k) instead of timing out on a 360k-triangle mesh."""
     m = tri_mesh
+    if max_input_tris is None:
+        max_input_tris = int(min(360000, max(60000, 8 * int(target_quads))))
     if len(m.faces) > max_input_tris:
         pd = sp._trimesh_to_vtk(m)
         qd = vtk.vtkQuadricDecimation()

@@ -386,3 +386,18 @@ def test_repair_watertight_removes_three_way_edge():
     assert not bad.is_watertight
     fixed, ok = sp._repair_watertight(bad)
     assert ok and fixed.is_watertight
+
+
+def test_tiled_isosurface_is_watertight_when_a_face_lies_on_a_sample_plane():
+    from app import surface_polish as sp
+    vx = 0.05
+    # flat stem ends exactly on lattice planes that are also tile seams (z = lo + 20 * vx and lo + 40 * vx)
+    lo = np.array([-1.0, -1.0, -1.0])
+    cyl = trimesh.creation.cylinder(radius=0.3, height=40 * vx, sections=48)
+    cyl.apply_translation([0.0, 0.0, lo[2] + 40 * vx / 2 + 20 * vx])
+    hi = np.array([1.0, 1.0, lo[2] + 60 * vx + 0.4])
+    poly, st = sp._tiled_isosurface(cyl, lo, hi, vx, sigma_mm=0.078, groove_sigma_mm=0.078, bores=[], gem_meshes=None,
+                                    tile_mm=1.0, workers=1)
+    m = sp._vtk_to_trimesh(poly)
+    assert st["tiles"] > 1
+    assert m.is_watertight and abs(m.volume) > 0.1
