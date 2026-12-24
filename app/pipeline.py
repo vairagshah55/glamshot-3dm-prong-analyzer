@@ -349,6 +349,7 @@ def process(input_path: str, output_path: str, prong_height_mm: float,
                 sigma_mm=float(smooth_sigma_mm),
                 trim_retainers=bool(blend if trim_retainers is None else trim_retainers),
                 static_meshes=[replacements.get(p.index, p.mesh) for p in metal if p.kind == "STATIC"],
+                protect_meshes=[replacements.get(p.index, p.mesh) for p in metal if p.kind == "PRONG"],
                 drop_thin_strands=bool(drop_thin_strands),
             )
             layer = max(metal, key=lambda p: float(p.mesh.area)).index

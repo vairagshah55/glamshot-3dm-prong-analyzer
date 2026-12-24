@@ -333,3 +333,29 @@ def test_static_meshes_protects_standalone_prongs_from_retainer_trim():
 
 
 
+
+
+def test_protect_meshes_keeps_prong_beside_a_retainer_wall_from_being_notched():
+    """The retainer-trim ring runs around a small stone and used to cut straight through a prong standing next to a
+    castle wall (the stem got a notch and the smoothing then sagged it). Prong parts passed as protect_meshes stay whole."""
+    from app import surface_polish as sp
+    g = make_gem()
+    g.apply_scale(0.83 / GIRDLE_R)
+    fr = ge.analyze_gem(g)
+    gz = float(fr.center[2] + fr.girdle_h)
+    wall = trimesh.creation.box([0.45, 0.45, 1.2])
+    wall.apply_translation([0.95, 0.0, gz + 0.25])             # flat-topped boxy wall in the ring, well above the cut height
+    prong = trimesh.creation.cylinder(radius=0.17, height=1.2, sections=32)
+    prong.apply_translation([-0.4, 1.0, gz + 0.1])             # round prong, also inside the ring, top at gz + 0.7
+
+    def prong_top(mesh):
+        v = np.asarray(mesh.vertices)
+        near = (np.hypot(v[:, 0] + 0.4, v[:, 1] - 1.0) < 0.12)
+        return float(v[near, 2].max() - gz)
+
+    kw = dict(voxel=0.05, sigma_mm=0.04, static_meshes=[wall], max_faces=40000)
+    cut, st_cut = sp.unify_and_smooth([wall, prong], [fr], **kw)
+    kept, st_kept = sp.unify_and_smooth([wall, prong], [fr], protect_meshes=[prong], **kw)
+    assert st_cut["retainers_trimmed"] >= 1 and st_kept["retainers_trimmed"] >= 1, (st_cut, st_kept)
+    assert prong_top(cut) < 0.45, prong_top(cut)               # without protection the ring slices the prong down
+    assert prong_top(kept) > 0.62, prong_top(kept)             # with it the prong keeps its height (0.70)

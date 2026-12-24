@@ -242,9 +242,14 @@ def unify_and_smooth(
     trim_retainers: bool = True,
     static_meshes: list[trimesh.Trimesh] | None = None,
     drop_thin_strands: bool = False,
+    protect_meshes: list[trimesh.Trimesh] | None = None,
 ) -> tuple[trimesh.Trimesh, dict]:
     """Merge all metal -> remove overshoots (bores & excess boxy retainers) -> SDF smooth joins/edges/walls
-    -> clamp bores & gems -> extract watertight smooth mesh with volume-preserving WindowedSinc polish."""
+    -> clamp bores & gems -> extract watertight smooth mesh with volume-preserving WindowedSinc polish.
+
+    protect_meshes: closed prong solids that the retainer-trim ring must never cut. The ring is built around a small
+    stone and can pass straight through a prong standing next to a castle wall (it notches the stem, and the smoothing
+    then sags it). Bore cuts are NOT protected: prong metal poking into a bore is still removed."""
     t0 = time.time()
     solids, loose = [], []
     for m in metal_meshes:
@@ -264,7 +269,7 @@ def unify_and_smooth(
     # Stage 2: Overshoot removal / surface adaptation FIRST (before rounding & smoothing!)
     t1 = time.time()
     bores = npol.detect_bores(raw, gem_frames) if gem_frames else []
-    cuts = []
+    cuts, ret_cuts = [], []
     for b in bores:
         if not b["has_intrusion"]:
             continue
@@ -294,12 +299,24 @@ def unify_and_smooth(
             ring = outer - inner
             R = trimmer._rotation_z_to(z["normal"])
             base = z["center"] + z["normal"] * (z["girdle_h"] + z["target_h"])
-            cuts.append(ring.transform(np.hstack([R, base.reshape(3, 1)])))
+            ret_cuts.append(ring.transform(np.hstack([R, base.reshape(3, 1)])))
             ret_trimmed += 1
+    bores_cut = len(cuts)
+    if ret_cuts:
+        ret_tool = m3d.Manifold.batch_boolean(ret_cuts, m3d.OpType.Add)
+        keep = []
+        for pm in protect_meshes or []:
+            try:
+                if pm is not None and len(pm.faces):
+                    keep.append(ext._solid(pm))
+            except Exception:
+                pass                                   # an open prong mesh simply stays unprotected
+        if keep:
+            ret_tool = ret_tool - (m3d.Manifold.batch_boolean(keep, m3d.OpType.Add) if len(keep) > 1 else keep[0])
+        cuts.append(ret_tool)
     if cuts:
         fused = fused - m3d.Manifold.batch_boolean(cuts, m3d.OpType.Add)
         raw = ext._drop_voids(trimmer._from_manifold(fused))
-    bores_cut = len(cuts) - ret_trimmed
     log.info("[surface_polish] 2/5 overshoot cleanup in %.2fs | bores=%d cut=%d retainers_trimmed=%d",
              time.time() - t1, len(bores), bores_cut, ret_trimmed)
 
