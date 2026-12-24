@@ -359,3 +359,30 @@ def test_protect_meshes_keeps_prong_beside_a_retainer_wall_from_being_notched():
     assert st_cut["retainers_trimmed"] >= 1 and st_kept["retainers_trimmed"] >= 1, (st_cut, st_kept)
     assert prong_top(cut) < 0.45, prong_top(cut)               # without protection the ring slices the prong down
     assert prong_top(kept) > 0.62, prong_top(kept)             # with it the prong keeps its height (0.70)
+
+
+def test_tiled_isosurface_matches_single_tile_and_is_watertight():
+    from app import surface_polish as sp
+    raw = trimesh.creation.box(extents=(3.0, 1.2, 0.2))
+    lo, hi = raw.bounds[0] - 0.4, raw.bounds[1] + 0.4
+    kw = dict(vx=0.05, sigma_mm=0.08, groove_sigma_mm=0.08, bores=[], gem_meshes=None, workers=1)
+    many, st = sp._tiled_isosurface(raw, lo, hi, tile_mm=1.0, **kw)
+    one, _ = sp._tiled_isosurface(raw, lo, hi, tile_mm=50.0, **kw)
+    assert st["tiles"] > 1
+    a, b = sp._vtk_to_trimesh(many), sp._vtk_to_trimesh(one)
+    assert a.is_watertight and b.is_watertight
+    assert len(a.faces) == len(b.faces)
+    assert abs(a.volume - b.volume) < 1e-6 * abs(b.volume)
+
+
+def test_repair_watertight_removes_three_way_edge():
+    from app import surface_polish as sp
+    m = trimesh.creation.box(extents=(1, 1, 1))
+    v = m.vertices
+    a, b = m.edges_sorted[0]
+    extra = np.vstack([v, v[a] + np.array([0.3, 0.3, 0.3])])
+    f = np.vstack([m.faces, [[a, b, len(v)]]])
+    bad = trimesh.Trimesh(extra, f, process=False)
+    assert not bad.is_watertight
+    fixed, ok = sp._repair_watertight(bad)
+    assert ok and fixed.is_watertight

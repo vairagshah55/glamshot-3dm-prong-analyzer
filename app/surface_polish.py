@@ -45,8 +45,9 @@ def _vtk_to_trimesh(pd: vtk.vtkPolyData) -> trimesh.Trimesh:
 
 
 def _rasterize_occ(mesh: trimesh.Trimesh, origin: np.ndarray, dims: np.ndarray, voxel: float) -> np.ndarray:
-    """Fast C++ scanline voxelization of a closed mesh -> bool array shaped (Z, Y, X)."""
-    pd = _trimesh_to_vtk(mesh)
+    """Fast C++ scanline voxelization of a closed mesh -> bool array shaped (Z, Y, X). `mesh` may be a trimesh or an
+    already converted vtkPolyData."""
+    pd = mesh if isinstance(mesh, vtk.vtkPolyData) else _trimesh_to_vtk(mesh)
     sten = vtk.vtkPolyDataToImageStencil()
     sten.SetInputData(pd)
     sten.SetOutputOrigin(float(origin[0]), float(origin[1]), float(origin[2]))
@@ -232,6 +233,150 @@ def _strip_thin_bridges(occ: np.ndarray, voxel: float, min_thickness_mm: float =
     return occ & (d_core <= r + 0.01)
 
 
+_TILE: dict = {}          # per worker process: the shared, read-only inputs of the tile jobs
+
+
+def _tile_init(raw: trimesh.Trimesh, gem_meshes: list, bores: list, prm: dict) -> None:
+    _TILE.clear()
+    _TILE.update(prm, raw_pd=_trimesh_to_vtk(raw), gems=gem_meshes or [], bores=bores or [])
+
+
+def _tile_compute(ab) -> tuple | None:
+    """One tile: field with padding -> smooth -> clamps -> flying-edges on the core samples.
+    Returns (vertices, faces, bore ids clamped, gem ids clamped) or None when the tile holds no surface."""
+    a, b = (np.asarray(x) for x in ab)
+    c = _TILE
+    vx, P, lo = c["vx"], c["P"], c["lo"]
+    c_lo = lo + a * vx
+    t_lo = lo + (a - P) * vx
+    t_dims = (b - a) + 2 * P + 1
+    occ = _rasterize_occ(c["raw_pd"], t_lo, t_dims, vx)
+    if not occ.any() or occ.all():
+        return None
+    d_out, d_in = _vtk_edt(~occ, vx), _vtk_edt(occ, vx)
+    del occ
+    sdf_raw = np.clip(d_out - d_in, -c["clip"], c["clip"]).astype(np.float32)
+    del d_out, d_in
+    sdf = _groove_preserving_smooth(sdf_raw, vx, c["sigma"], c["groove"])
+    bore_hit = [i for i, bo in enumerate(c["bores"]) if _clamp_bores(sdf, [bo], t_lo, t_dims, vx)]
+    gem_hit = [i for i, gm in enumerate(c["gems"]) if _clamp_gems(sdf, sdf_raw, [gm], t_lo, t_dims, vx)]
+    del sdf_raw
+    nx, ny, nz = (b - a) + 1
+    core = np.ascontiguousarray(sdf[P:P + nz, P:P + ny, P:P + nx])
+    del sdf
+    img = vtk.vtkImageData()
+    img.SetSpacing(vx, vx, vx)
+    img.SetOrigin(float(c_lo[0]), float(c_lo[1]), float(c_lo[2]))
+    img.SetDimensions(int(nx), int(ny), int(nz))
+    img.GetPointData().SetScalars(vn.numpy_to_vtk(core.ravel(order="C"), deep=True, array_type=vtk.VTK_FLOAT))
+    fe = vtk.vtkFlyingEdges3D()
+    fe.SetInputData(img)
+    fe.SetValue(0, 0.0)
+    fe.ComputeNormalsOff()
+    fe.Update()
+    if not fe.GetOutput().GetNumberOfCells():
+        return None
+    m = _vtk_to_trimesh(fe.GetOutput())
+    return np.asarray(m.vertices, np.float64), np.asarray(m.faces, np.int64), bore_hit, gem_hit
+
+
+def _tile_workers(P: int, n_t: int) -> int:
+    """Parallel tile workers the free memory allows (a fine tile needs about 44 bytes per padded voxel)."""
+    import os
+    try:
+        import psutil
+        avail = psutil.virtual_memory().available / 2 ** 30
+    except Exception:
+        return 1
+    per = ((n_t + 2 * P + 1) ** 3) * 44 / 2 ** 30 + 0.4
+    return int(max(1, min(8, (os.cpu_count() or 2) - 1, (avail - 0.6) // per)))
+
+
+def _tiled_isosurface(raw: trimesh.Trimesh, lo: np.ndarray, hi: np.ndarray, vx: float, sigma_mm: float,
+                      groove_sigma_mm: float, bores: list, gem_meshes: list | None, tile_mm: float = 4.0,
+                      clip_mm: float = 0.35, workers: int | None = None) -> tuple[vtk.vtkPolyData, dict]:
+    """Zero level set of the smoothed signed-distance field of `raw` on ONE global lattice of spacing `vx`, built tile
+    by tile so a very fine voxel (0.02 mm) fits in memory, tiles with no metal surface cost nothing, and tiles run in
+    parallel worker processes when memory allows.
+
+    Why: on thin plates (castle walls, ~0.17 mm) a 0.04 mm lattice leaves sawtooth rims; 0.02 mm does not, while a
+    single 0.02 mm grid over the whole ring would need ~500 M voxels.
+
+    Seams: neighbouring tiles share the sample plane between them, and each tile is computed with enough padding
+    (blur support + clip band) that the field on that plane is identical from both sides. Flying-edges therefore
+    produces identical vertices on the plane and the tiles weld into one watertight surface.
+    The signed distance is clipped to +-clip_mm (the Gaussian only ever needs values near the surface), which is what
+    makes the padding finite. No exact-distance refinement: at this voxel size it changes nothing visible."""
+    dims = np.ceil((hi - lo) / vx).astype(int) + 1                       # samples per axis (x, y, z)
+    n_t = max(8, int(round(tile_mm / vx)))                               # cells per tile edge
+    P = int(np.ceil((4.0 * sigma_mm + clip_mm + 0.15) / vx))             # padding in samples: blur support + clip band
+    tri = np.asarray(raw.triangles)
+    tmin, tmax = tri.min(axis=1), tri.max(axis=1)
+    near = clip_mm + 0.1
+    jobs, skipped = [], 0
+    for ax in range(0, dims[0] - 1, n_t):
+        for ay in range(0, dims[1] - 1, n_t):
+            for az in range(0, dims[2] - 1, n_t):
+                a = np.array([ax, ay, az])
+                b = np.minimum(a + n_t, dims - 1)                        # last core sample of the tile (shared with the next)
+                if np.any(np.all((tmax >= lo + a * vx - near) & (tmin <= lo + b * vx + near), axis=1)):
+                    jobs.append((a, b))
+                else:
+                    skipped += 1
+    prm = dict(vx=vx, P=P, lo=lo, sigma=sigma_mm, groove=groove_sigma_mm, clip=clip_mm)
+    gems = [g for g in (gem_meshes or [])]
+    w = _tile_workers(P, n_t) if workers is None else int(workers)
+    w = max(1, min(w, len(jobs)))
+    if w > 1 and len(jobs) > 2:
+        from concurrent.futures import ProcessPoolExecutor
+        log.info("[surface_polish] %d tiles on %d worker processes", len(jobs), w)
+        with ProcessPoolExecutor(w, initializer=_tile_init, initargs=(raw, gems, bores, prm)) as ex:
+            results = list(ex.map(_tile_compute, jobs, chunksize=1))
+    else:
+        _tile_init(raw, gems, bores, prm)
+        results = [_tile_compute(j) for j in jobs]
+        _TILE.clear()
+    pieces = [r for r in results if r is not None]
+    if not pieces:
+        raise ValueError("tiled smoothing produced no surface")
+    off = np.cumsum([0] + [len(p[0]) for p in pieces[:-1]])
+    V = np.vstack([p[0] for p in pieces])
+    F = np.vstack([p[1] + o for p, o in zip(pieces, off)])
+    cl = vtk.vtkCleanPolyData()                                          # weld the identical seam vertices
+    cl.SetInputData(_trimesh_to_vtk(trimesh.Trimesh(V, F, process=False)))
+    cl.SetToleranceIsAbsolute(True)
+    cl.SetAbsoluteTolerance(1e-5)
+    cl.ConvertLinesToPointsOff()
+    cl.ConvertPolysToLinesOff()
+    cl.ConvertStripsToPolysOff()
+    cl.Update()
+    return cl.GetOutput(), {"tiles": len(pieces), "tiles_skipped": skipped + len(results) - len(pieces), "workers": w,
+                            "bores_clamped": len({i for p in pieces for i in p[2]}),
+                            "gems_clamped": len({i for p in pieces for i in p[3]})}
+
+
+def _repair_watertight(m: trimesh.Trimesh, rounds: int = 4) -> tuple[trimesh.Trimesh, bool]:
+    """Marching cubes can leave a handful of open or 3-way edges where a thin feature is about one voxel wide. One such
+    flaw makes the whole shell fail later steps (the NURBS conversion keeps only watertight shells), so drop the
+    smallest extra face on each 3-way edge and fill the holes. Typically a few edges out of ~360 000 triangles."""
+    for _ in range(rounds):
+        if m.is_watertight:
+            return m, True
+        _, inv, cnt = np.unique(m.edges_sorted, axis=0, return_inverse=True, return_counts=True)
+        inv = np.asarray(inv).ravel()
+        drop = set()
+        for ei in np.where(cnt > 2)[0]:
+            fs = np.where(inv == ei)[0] // 3
+            drop.update(fs[np.argsort(m.area_faces[fs])[:-2]].tolist())
+        if drop:
+            keep = np.ones(len(m.faces), bool)
+            keep[list(drop)] = False
+            m.update_faces(keep)
+            m.remove_unreferenced_vertices()
+        trimesh.repair.fill_holes(m)
+    return m, bool(m.is_watertight)
+
+
 def unify_and_smooth(
     metal_meshes: list[trimesh.Trimesh],
     gem_frames: list,
@@ -243,14 +388,21 @@ def unify_and_smooth(
     static_meshes: list[trimesh.Trimesh] | None = None,
     drop_thin_strands: bool = False,
     protect_meshes: list[trimesh.Trimesh] | None = None,
+    tile_mm: float | None = None,
 ) -> tuple[trimesh.Trimesh, dict]:
     """Merge all metal -> remove overshoots (bores & excess boxy retainers) -> SDF smooth joins/edges/walls
     -> clamp bores & gems -> extract watertight smooth mesh with volume-preserving WindowedSinc polish.
 
     protect_meshes: closed prong solids that the retainer-trim ring must never cut. The ring is built around a small
     stone and can pass straight through a prong standing next to a castle wall (it notches the stem, and the smoothing
-    then sags it). Bore cuts are NOT protected: prong metal poking into a bore is still removed."""
+    then sags it). Bore cuts are NOT protected: prong metal poking into a bore is still removed.
+
+    tile_mm: when set, the smoothing field is built tile by tile (see _tiled_isosurface) at exactly `voxel`, with no
+    voxel-count cap. Use voxel=0.02 for clean thin-plate rims. None keeps the single-grid path (voxel auto-coarsened)."""
     t0 = time.time()
+    if tile_mm and drop_thin_strands:                  # the strand filter needs one global grid
+        log.info("[surface_polish] thin-strand removal needs the single-grid path; tiled fine voxels are off for this run")
+        tile_mm = None
     solids, loose = [], []
     for m in metal_meshes:
         if m is None or not len(m.faces):
@@ -324,43 +476,52 @@ def unify_and_smooth(
     t2 = time.time()
     pad = max(0.36, sigma_mm * 4.5)
     lo, hi = raw.bounds[0] - pad, raw.bounds[1] + pad
-    vx = _choose_voxel(lo, hi, voxel)
-    dims = np.ceil((hi - lo) / vx).astype(int) + 1
-    occ = _rasterize_occ(raw, lo, dims, vx)
-    if drop_thin_strands:
-        occ = _strip_thin_bridges(occ, vx)
-    # _vtk_edt computes distance from 1-voxels to nearest 0-voxel:
-    # outside distance = edt(~occ), inside distance = edt(occ)
-    d_out = _vtk_edt(~occ, vx)
-    d_in = _vtk_edt(occ, vx)
-    sdf_raw = d_out - d_in
-    del d_out, d_in
-    band_mm = max(0.18, 2.5 * sigma_mm)
-    exact_vox = _refine_narrow_band_exact_sdf(sdf_raw, occ, raw, lo, vx, band_mm)
-    del occ
-    sdf = _groove_preserving_smooth(sdf_raw, vx, sigma_mm, groove_sigma_mm=0.022)
-    bores_clamped = _clamp_bores(sdf, bores, lo, dims, vx) if bores else 0
-    gems_clamped = _clamp_gems(sdf, sdf_raw, gem_meshes, lo, dims, vx) if gem_meshes else 0
-    del sdf_raw
-    log.info("[surface_polish] 3/5 exact-SDF groove-preserving smooth in %.2fs | voxel=%.4fmm dims=%s band=%.2fmm (%d vox) sigma=%.3fmm bores_clamped=%d gems_clamped=%d",
-             time.time() - t2, vx, dims.tolist(), band_mm, exact_vox, sigma_mm, bores_clamped, gems_clamped)
+    if tile_mm:
+        vx = float(voxel)
+        iso_poly, tstat = _tiled_isosurface(raw, lo, hi, vx, sigma_mm, 0.022, bores, gem_meshes, tile_mm=float(tile_mm))
+        exact_vox, bores_clamped, gems_clamped = 0, tstat["bores_clamped"], tstat["gems_clamped"]
+        log.info("[surface_polish] 3/5 tiled SDF smooth in %.2fs | voxel=%.4fmm tiles=%d (skipped %d) workers=%d sigma=%.3fmm bores_clamped=%d gems_clamped=%d",
+                 time.time() - t2, vx, tstat["tiles"], tstat["tiles_skipped"], tstat["workers"], sigma_mm, bores_clamped, gems_clamped)
+        t3 = time.time()
+    else:
+        vx = _choose_voxel(lo, hi, voxel)
+        dims = np.ceil((hi - lo) / vx).astype(int) + 1
+        occ = _rasterize_occ(raw, lo, dims, vx)
+        if drop_thin_strands:
+            occ = _strip_thin_bridges(occ, vx)
+        # _vtk_edt computes distance from 1-voxels to nearest 0-voxel:
+        # outside distance = edt(~occ), inside distance = edt(occ)
+        d_out = _vtk_edt(~occ, vx)
+        d_in = _vtk_edt(occ, vx)
+        sdf_raw = d_out - d_in
+        del d_out, d_in
+        band_mm = max(0.18, 2.5 * sigma_mm)
+        exact_vox = _refine_narrow_band_exact_sdf(sdf_raw, occ, raw, lo, vx, band_mm)
+        del occ
+        sdf = _groove_preserving_smooth(sdf_raw, vx, sigma_mm, groove_sigma_mm=0.022)
+        bores_clamped = _clamp_bores(sdf, bores, lo, dims, vx) if bores else 0
+        gems_clamped = _clamp_gems(sdf, sdf_raw, gem_meshes, lo, dims, vx) if gem_meshes else 0
+        del sdf_raw
+        log.info("[surface_polish] 3/5 exact-SDF groove-preserving smooth in %.2fs | voxel=%.4fmm dims=%s band=%.2fmm (%d vox) sigma=%.3fmm bores_clamped=%d gems_clamped=%d",
+                 time.time() - t2, vx, dims.tolist(), band_mm, exact_vox, sigma_mm, bores_clamped, gems_clamped)
 
-    # Stage 4: Extract smooth watertight mesh via C++ FlyingEdges3D + volume-preserving WindowedSinc
-    t3 = time.time()
-    out_img = vtk.vtkImageData()
-    out_img.SetSpacing(vx, vx, vx)
-    out_img.SetOrigin(float(lo[0]), float(lo[1]), float(lo[2]))
-    out_img.SetDimensions(int(dims[0]), int(dims[1]), int(dims[2]))
-    out_img.GetPointData().SetScalars(vn.numpy_to_vtk(sdf.ravel(order="C"), deep=True, array_type=vtk.VTK_FLOAT))
-    del sdf
-    fe = vtk.vtkFlyingEdges3D()
-    fe.SetInputData(out_img)
-    fe.SetValue(0, 0.0)
-    fe.ComputeNormalsOff()
-    fe.Update()
+        # Stage 4: Extract smooth watertight mesh via C++ FlyingEdges3D + volume-preserving WindowedSinc
+        t3 = time.time()
+        out_img = vtk.vtkImageData()
+        out_img.SetSpacing(vx, vx, vx)
+        out_img.SetOrigin(float(lo[0]), float(lo[1]), float(lo[2]))
+        out_img.SetDimensions(int(dims[0]), int(dims[1]), int(dims[2]))
+        out_img.GetPointData().SetScalars(vn.numpy_to_vtk(sdf.ravel(order="C"), deep=True, array_type=vtk.VTK_FLOAT))
+        del sdf
+        fe = vtk.vtkFlyingEdges3D()
+        fe.SetInputData(out_img)
+        fe.SetValue(0, 0.0)
+        fe.ComputeNormalsOff()
+        fe.Update()
+        iso_poly = fe.GetOutput()
 
     ws = vtk.vtkWindowedSincPolyDataFilter()
-    ws.SetInputConnection(fe.GetOutputPort())
+    ws.SetInputData(iso_poly)
     ws.SetNumberOfIterations(30)
     ws.SetPassBand(0.04)
     ws.BoundarySmoothingOff()
@@ -387,6 +548,11 @@ def unify_and_smooth(
     elif out_m.is_watertight and out_m.volume < 0:
         out_m.invert()
     out_m = ext._drop_voids(out_m)
+    repaired = False
+    if not out_m.is_watertight:
+        before = len(out_m.faces)
+        out_m, repaired = _repair_watertight(out_m)
+        log.info("[surface_polish] mesh was not watertight; repair %s (faces %d -> %d)", "succeeded" if repaired else "FAILED", before, len(out_m.faces))
     # Re-append any unrepairable non-solid metal parts untouched so nothing is ever silently lost
     if loose:
         out_m = trimesh.util.concatenate([out_m] + [
@@ -403,6 +569,8 @@ def unify_and_smooth(
         "voxel_mm": vx,
         "sigma_mm": sigma_mm,
         "exact_band_voxels": exact_vox,
+        "tiled": bool(tile_mm),
+        "repaired": bool(repaired),
         "faces": int(len(out_m.faces)),
         "watertight": bool(out_m.is_watertight),
         "elapsed_s": round(elapsed, 2),

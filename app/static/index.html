@@ -1005,6 +1005,8 @@ $("f").onsubmit = async e => {
     RESULT_NEW = fresh;
     endLoad();
     MESH_ITEMS = [...items.values()]; JOB = j.job; SRC = "mesh"; resetNurbs(!!(j.report.nurbs && !j.report.nurbs.error && j.report.nurbs.brep3dm));
+    $("dl").href = "/api/download/"+j.job; $("dl").style.display="block";
+    if (j.report.nurbs && !j.report.nurbs.error) { $("dlStep").href = "/api/download-step/"+j.job; $("dlStep").style.display="block"; }
     const v2 = show("v2", MESH_ITEMS, false);
     syncCameras(views.v1, v2);
     if ($("hlTrim").checked) highlight(picked);

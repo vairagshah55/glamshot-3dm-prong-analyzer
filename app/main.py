@@ -95,6 +95,12 @@ def _save_upload(file: UploadFile, tmp: str) -> str:
     return src
 
 
+def _check_voxel(v: float):
+    """0 = single coarser grid; otherwise 0.015 - 0.08 mm (finer would need far more memory and time than it is worth)."""
+    if v != 0 and not 0.015 <= v <= 0.08:
+        raise HTTPException(422, "smooth_voxel_mm must be 0 (coarse single grid) or between 0.015 and 0.08 mm")
+
+
 def _validate(prong_height_mm, tip_roundness, mode, finish="dome", quality="high"):
     if not -2 <= prong_height_mm <= 5:          # negative: below the table (only meaningful when measuring from it)
         raise HTTPException(422, "prong_height_mm must be between -2 and 5")
@@ -154,8 +160,9 @@ def api_process(file: UploadFile = File(...), prong_height_mm: float = Form(...)
                 nurbs: bool = Form(False), blend: bool = Form(False),
                 clean_bores: bool | None = Form(None), trim_retainers: bool | None = Form(None),
                 soften_edges: bool | None = Form(None), smooth_metal: bool | None = Form(None),
-                smooth_sigma_mm: float = Form(0.078), rhino_version: int = Form(CURRENT_RHINO)):
+                smooth_sigma_mm: float = Form(0.078), smooth_voxel_mm: float = Form(0.02), rhino_version: int = Form(CURRENT_RHINO)):
     _validate(prong_height_mm, tip_roundness, mode, finish, quality)
+    _check_voxel(smooth_voxel_mm)
     _check_rhino_version(rhino_version)
     lh = _layer_heights(layer_heights)
     ls = _layer_scales(layer_scales)
@@ -180,7 +187,8 @@ def api_process(file: UploadFile = File(...), prong_height_mm: float = Form(...)
                          nurbs_path=os.path.join(tmp, "out.step") if nurbs else None,
                          nurbs3dm_path=os.path.join(tmp, "out_nurbs.3dm") if nurbs else None, blend=blend,
                          clean_bores=clean_bores, trim_retainers=trim_retainers, soften_edges=soften_edges,
-                         smooth_metal=smooth_metal, smooth_sigma_mm=smooth_sigma_mm)
+                         smooth_metal=smooth_metal, smooth_sigma_mm=smooth_sigma_mm,
+                         smooth_voxel_mm=smooth_voxel_mm)
         pv = from_parts(parts, repl, only_changed=True)     # the page already has the originals
     except Exception as e:
         log.exception("[api/process:%s] failed after %.2fs: %s", job[:8], time.time() - t0, e)
@@ -381,9 +389,10 @@ def process_3dm(file: UploadFile = File(...), prong_height_mm: float = Form(...)
                 nurbs: bool = Form(False), blend: bool = Form(False),
                 clean_bores: bool | None = Form(None), trim_retainers: bool | None = Form(None),
                 soften_edges: bool | None = Form(None), smooth_metal: bool | None = Form(None),
-                smooth_sigma_mm: float = Form(0.078), rhino_version: int = Form(CURRENT_RHINO)):
+                smooth_sigma_mm: float = Form(0.078), smooth_voxel_mm: float = Form(0.02), rhino_version: int = Form(CURRENT_RHINO)):
     """Plain API: upload .3dm, get the trimmed .3dm back (nurbs=true returns editable NURBS polysurfaces)."""
     _validate(prong_height_mm, tip_roundness, mode, finish, quality)
+    _check_voxel(smooth_voxel_mm)
     _check_rhino_version(rhino_version)
     lh = _layer_heights(layer_heights)
     ls = _layer_scales(layer_scales)
@@ -401,7 +410,8 @@ def process_3dm(file: UploadFile = File(...), prong_height_mm: float = Form(...)
                          layer_scales=ls, keep_prongs=keep_prongs, round_beads=round_beads,
                          nurbs_path=None, nurbs3dm_path=nurbs_dst, blend=blend,
                          clean_bores=clean_bores, trim_retainers=trim_retainers, soften_edges=soften_edges,
-                         smooth_metal=smooth_metal, smooth_sigma_mm=smooth_sigma_mm)
+                         smooth_metal=smooth_metal, smooth_sigma_mm=smooth_sigma_mm,
+                         smooth_voxel_mm=smooth_voxel_mm)
     except Exception as e:
         log.exception("[process-3dm] failed after %.2fs: %s", time.time() - t0, e)
         shutil.rmtree(tmp, ignore_errors=True)
