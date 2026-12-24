@@ -296,7 +296,7 @@ button:focus-visible{outline:2px solid var(--gold-500);outline-offset:2px}
 <input type="hidden" name="remove" id="rmList">
 </div>
 <button id="b" disabled>Trim prongs</button>
-<a id="dl" href="#">Download trimmed.3dm (mesh)</a>
+<a id="dl" href="#">Download trimmed.3dm (MESH only — not NURBS)</a>
 <a id="dlMeshNurbs" href="#">Download trimmed_mesh_to_nurbs.3dm (editable NURBS)</a>
 <a id="dlNurbs" href="#">Download trimmed_nurbs.3dm (OCCT NURBS)</a>
 <a id="dlStep" href="#">Download trimmed.step (same, as STEP)</a>
@@ -1295,12 +1295,18 @@ async function startMeshToNurbs(job){
   const btn = $("srcTog").querySelector('[data-src="m2n"]');
   btn.disabled = true; btn.textContent = "Mesh → NURBS ⟳";
   const dlm = $("dlMeshNurbs");
-  dlm.removeAttribute("href"); dlm.textContent = "Editable NURBS file (trimmed_mesh_to_nurbs.3dm) is being prepared… ⟳";
+  const T0 = Date.now(), TITLE0 = document.title;
+  const clock = () => { const sec = Math.round((Date.now() - T0) / 1000); return Math.floor(sec / 60) + ":" + String(sec % 60).padStart(2, "0"); };
+  const label = () => `Editable NURBS file is being prepared automatically… ${clock()} (usually 2\u20135 min). Keep this page open — the download button appears here. ⟳`;
+  dlm.removeAttribute("href"); dlm.textContent = label();
+  $("msg").textContent += `\n\nThe mesh file is ready. The editable NURBS polysurface file is made from it automatically and takes a few more minutes — watch the grey button under Trim Prongs; it turns blue when the NURBS file can be downloaded.`;
+  dlm.dataset.busy = "1";
+  const tick = setInterval(() => { if (dlm.dataset.busy) dlm.textContent = label(); else clearInterval(tick); }, 1000);
   dlm.style.display = "block"; dlm.style.opacity = ".55"; dlm.style.pointerEvents = "none";
   try {
     const r = await fetch("/api/mesh-to-nurbs/" + job, {method:"POST"});
-    if (!r.ok) { btn.textContent = "Mesh → NURBS (err)"; dlm.textContent = "Editable NURBS file could not be started"; return; }
-  } catch (e) { btn.textContent = "Mesh → NURBS (err)"; dlm.textContent = "Editable NURBS file could not be started"; return; }
+    if (!r.ok) { btn.textContent = "Mesh → NURBS (err)"; delete dlm.dataset.busy; dlm.textContent = "Editable NURBS file could not be started"; return; }
+  } catch (e) { btn.textContent = "Mesh → NURBS (err)"; delete dlm.dataset.busy; dlm.textContent = "Editable NURBS file could not be started"; return; }
   M2N_TIMER = setInterval(async () => {
     if (JOB !== job) { clearInterval(M2N_TIMER); M2N_TIMER = null; return; }
     try {
@@ -1308,14 +1314,17 @@ async function startMeshToNurbs(job){
       if (st.status === "done") {
         clearInterval(M2N_TIMER); M2N_TIMER = null;
         btn.disabled = false; btn.textContent = "Mesh → NURBS ✓";
+        delete dlm.dataset.busy;
         dlm.href = "/api/download-mesh-nurbs/" + job;
         dlm.textContent = "Download trimmed_mesh_to_nurbs.3dm (editable NURBS)";
         dlm.style.opacity = ""; dlm.style.pointerEvents = ""; dlm.style.display = "block";
+        document.title = "✓ NURBS ready — " + TITLE0; setTimeout(() => { document.title = TITLE0; }, 60000);
+        dlm.scrollIntoView({block: "nearest", behavior: "smooth"});
         const s = st.stats || {};
         $("msg").textContent += `\nMesh → NURBS ready: ${s.quads} quads → ${s.nurbs_faces} smooth C² NURBS face(s), solid=${s.solid}, valid=${s.valid}, err p50=${s.p50_mm} mm / p95=${s.p95_mm} mm (${s.file_mb} MB, ${s.elapsed_s}s).`;
       } else if (st.status === "error") {
         clearInterval(M2N_TIMER); M2N_TIMER = null;
-        btn.textContent = "Mesh → NURBS (failed)"; dlm.textContent = "Editable NURBS file failed — see message above";
+        btn.textContent = "Mesh → NURBS (failed)"; delete dlm.dataset.busy; dlm.textContent = "Editable NURBS file failed — see message above";
         $("msg").textContent += `\nMesh → NURBS failed: ${st.error || "unknown error"}.`;
       }
     } catch (_) {}
