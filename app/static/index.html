@@ -1294,10 +1294,13 @@ function resetNurbs(canNurbs){
 async function startMeshToNurbs(job){
   const btn = $("srcTog").querySelector('[data-src="m2n"]');
   btn.disabled = true; btn.textContent = "Mesh → NURBS ⟳";
+  const dlm = $("dlMeshNurbs");
+  dlm.removeAttribute("href"); dlm.textContent = "Editable NURBS file (trimmed_mesh_to_nurbs.3dm) is being prepared… ⟳";
+  dlm.style.display = "block"; dlm.style.opacity = ".55"; dlm.style.pointerEvents = "none";
   try {
     const r = await fetch("/api/mesh-to-nurbs/" + job, {method:"POST"});
-    if (!r.ok) { btn.textContent = "Mesh → NURBS (err)"; return; }
-  } catch (e) { btn.textContent = "Mesh → NURBS (err)"; return; }
+    if (!r.ok) { btn.textContent = "Mesh → NURBS (err)"; dlm.textContent = "Editable NURBS file could not be started"; return; }
+  } catch (e) { btn.textContent = "Mesh → NURBS (err)"; dlm.textContent = "Editable NURBS file could not be started"; return; }
   M2N_TIMER = setInterval(async () => {
     if (JOB !== job) { clearInterval(M2N_TIMER); M2N_TIMER = null; return; }
     try {
@@ -1305,13 +1308,14 @@ async function startMeshToNurbs(job){
       if (st.status === "done") {
         clearInterval(M2N_TIMER); M2N_TIMER = null;
         btn.disabled = false; btn.textContent = "Mesh → NURBS ✓";
-        $("dlMeshNurbs").href = "/api/download-mesh-nurbs/" + job;
-        $("dlMeshNurbs").style.display = "block";
+        dlm.href = "/api/download-mesh-nurbs/" + job;
+        dlm.textContent = "Download trimmed_mesh_to_nurbs.3dm (editable NURBS)";
+        dlm.style.opacity = ""; dlm.style.pointerEvents = ""; dlm.style.display = "block";
         const s = st.stats || {};
         $("msg").textContent += `\nMesh → NURBS ready: ${s.quads} quads → ${s.nurbs_faces} smooth C² NURBS face(s), solid=${s.solid}, valid=${s.valid}, err p50=${s.p50_mm} mm / p95=${s.p95_mm} mm (${s.file_mb} MB, ${s.elapsed_s}s).`;
       } else if (st.status === "error") {
         clearInterval(M2N_TIMER); M2N_TIMER = null;
-        btn.textContent = "Mesh → NURBS (failed)";
+        btn.textContent = "Mesh → NURBS (failed)"; dlm.textContent = "Editable NURBS file failed — see message above";
         $("msg").textContent += `\nMesh → NURBS failed: ${st.error || "unknown error"}.`;
       }
     } catch (_) {}

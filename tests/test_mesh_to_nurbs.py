@@ -53,7 +53,7 @@ def test_async_mesh_to_nurbs_api_flow(tmp_path):
     client = TestClient(app)
     with open(src, "rb") as fh:
         r = client.post("/api/process", files={"file": ("in.3dm", fh, "application/octet-stream")},
-                        data={"prong_height_mm": "0.35", "blend": "true", "nurbs": "false"})
+                        data={"prong_height_mm": "0.35", "blend": "true", "nurbs": "false", "smooth_voxel_mm": "0"})
     assert r.status_code == 200, r.text
     job = r.json()["job"]
 
