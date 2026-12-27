@@ -38,9 +38,9 @@ def _quadriflow_worker(args):
     """Run QuadriFlow in an isolated child process so any native DLL issue can never crash the API server."""
     in_path, out_path, target_quads, adaptive_scale, seed = args
     from pyQuadriFlow.clib import load_library
-    data = np.load(in_path)
-    v32 = np.ascontiguousarray(data["v"], dtype=np.float32)
-    f32 = np.ascontiguousarray(data["f"], dtype=np.int32)
+    with np.load(in_path) as data:
+        v32 = np.ascontiguousarray(data["v"], dtype=np.float32)
+        f32 = np.ascontiguousarray(data["f"], dtype=np.int32)
     lib = load_library.load_library()
     lib.remesh_quadriflow.argtypes = [
         ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
@@ -71,14 +71,21 @@ def _quadriflow_worker(args):
     return True
 
 
-def _quad_remesh(tri_mesh: trimesh.Trimesh, target_quads: int, max_input_tris: int | None = None,
-                 timeout: float = 240.0) -> tuple[np.ndarray, np.ndarray]:
+def _quad_remesh(tri_mesh: trimesh.Trimesh, target_quads: int, max_input_tris: int = 360000,
+                 timeout: float = 360.0) -> tuple[np.ndarray, np.ndarray]:
     """Run QuadriFlow (uniform scale, full detail up to 360k tris) in an isolated worker -> (verts, quads).
-    QuadriFlow's time grows with its input size, so a coarse quad target gets a proportionally coarser input (8
-    triangles per wanted quad, at least 60k, at most 360k) instead of timing out on a 360k-triangle mesh."""
-    m = tri_mesh
-    if max_input_tris is None:
-        max_input_tris = int(min(360000, max(60000, 8 * int(target_quads))))
+    Avoids vtkQuadricDecimation on meshes <= 360k tris: decimated flat/beveled regions can remain manifold
+    yet stall QuadriFlow past its timeout, whereas the undecimated mesh solves in seconds."""
+    src_m = tri_mesh.copy()
+    sp._ensure_outward(src_m)
+    src_m, unfolded = sp._unfold_triangles(src_m)
+    if unfolded:
+        sp._ensure_outward(src_m)
+        log.info("[mesh-to-nurbs] unfolded inverted input triangles in %d round(s) before QuadriFlow", unfolded)
+    src_open, src_nm = sp._edge_topology(src_m)
+    if src_open or src_nm:
+        raise ValueError(f"Input to QuadriFlow is not a closed 2-manifold (open_edges={src_open}, nonmanifold_edges={src_nm})")
+    m = src_m
     if len(m.faces) > max_input_tris:
         pd = sp._trimesh_to_vtk(m)
         qd = vtk.vtkQuadricDecimation()
@@ -86,15 +93,19 @@ def _quad_remesh(tri_mesh: trimesh.Trimesh, target_quads: int, max_input_tris: i
         qd.SetTargetReduction(1.0 - float(max_input_tris) / float(len(m.faces)))
         qd.VolumePreservationOn()
         qd.Update()
-        m = sp._vtk_to_trimesh(qd.GetOutput())
-        m.merge_vertices(digits_vertex=5)
-        m.update_faces(m.nondegenerate_faces())
-        m.remove_unreferenced_vertices()
-    if not m.is_winding_consistent:
-        trimesh.repair.fix_normals(m)
-    elif m.is_watertight and m.volume < 0:
-        m = m.copy()
-        m.invert()
+        dec = sp._vtk_to_trimesh(qd.GetOutput())
+        dec.merge_vertices(digits_vertex=5)
+        dec.update_faces(dec.nondegenerate_faces())
+        dec.remove_unreferenced_vertices()
+        sp._ensure_outward(dec)
+        dec_open, dec_nm = sp._edge_topology(dec)
+        if dec.is_watertight and dec_open == 0 and dec_nm == 0 and len(dec.faces) >= 4:
+            m = dec
+        else:
+            log.warning("[mesh-to-nurbs] decimation broke topology (open=%d nm=%d); keeping undecimated %d tris",
+                        dec_open, dec_nm, len(src_m.faces))
+            m = src_m
+    sp._ensure_outward(m)
 
     with tempfile.TemporaryDirectory() as tmp:
         in_p = os.path.join(tmp, "in.npz")
@@ -102,18 +113,36 @@ def _quad_remesh(tri_mesh: trimesh.Trimesh, target_quads: int, max_input_tris: i
         np.savez(in_p, v=np.asarray(m.vertices, np.float32), f=np.asarray(m.faces, np.int32))
         p = mp.Process(target=_quadriflow_worker, args=((in_p, out_p, target_quads, False, 0),))
         p.start()
-        p.join(timeout=timeout)
-        if p.is_alive():
-            p.terminate()
-            p.join(timeout=5)
+        try:
+            p.join(timeout=timeout)
+            if p.is_alive():
+                p.terminate()
+                p.join(timeout=5)
+                if p.is_alive():
+                    p.kill()
+                    p.join(timeout=5)
+                raise TimeoutError(f"QuadriFlow timed out after {timeout:.0f}s")
+            if p.exitcode != 0 or not os.path.exists(out_p):
+                raise RuntimeError(f"QuadriFlow worker failed (exit={p.exitcode})")
+        finally:
             if p.is_alive():
                 p.kill()
                 p.join(timeout=5)
-            raise TimeoutError(f"QuadriFlow timed out after {timeout:.0f}s")
-        if p.exitcode != 0 or not os.path.exists(out_p):
-            raise RuntimeError(f"QuadriFlow worker failed (exit={p.exitcode})")
+            try:
+                p.close()
+            except ValueError:
+                pass
         with np.load(out_p) as out:
-            return out["v"].astype(np.float64), out["f"].astype(np.int64)
+            qv = out["v"].astype(np.float64)
+            qf = out["f"].astype(np.int64)
+    # Ensure outward quad winding matches the solid positive volume convention
+    t1 = qv[qf[:, [0, 1, 2]]]
+    t2 = qv[qf[:, [0, 2, 3]]]
+    qvol = float((np.einsum("ij,ij->i", t1[:, 0], np.cross(t1[:, 1], t1[:, 2])).sum()
+                  + np.einsum("ij,ij->i", t2[:, 0], np.cross(t2[:, 1], t2[:, 2])).sum()) / 6.0)
+    if qvol < 0:
+        qf = qf[:, ::-1].copy()
+    return qv, qf
 
 
 # ------------------------------------------------------------------ Exact Catmull-Clark topology & eigen-stencils
@@ -199,11 +228,15 @@ def _limit_positions(V: np.ndarray, v_rings, v_opp, val: np.ndarray) -> np.ndarr
 
 
 def _quad_flatness(V: np.ndarray, qf: np.ndarray) -> np.ndarray:
-    """Dot product between each quad's two triangle normals (< 0 indicates a folded/twisted quad)."""
+    """Minimum dot product across BOTH quad diagonals (< 0 indicates a folded, twisted, or bowtie quad)."""
     qp = V[qf]
     fn1 = np.cross(qp[:, 1] - qp[:, 0], qp[:, 2] - qp[:, 0])
     fn2 = np.cross(qp[:, 2] - qp[:, 0], qp[:, 3] - qp[:, 0])
-    return (fn1 * fn2).sum(1) / np.maximum(np.linalg.norm(fn1, axis=1) * np.linalg.norm(fn2, axis=1), 1e-12)
+    d02 = (fn1 * fn2).sum(1) / np.maximum(np.linalg.norm(fn1, axis=1) * np.linalg.norm(fn2, axis=1), 1e-12)
+    fn3 = np.cross(qp[:, 2] - qp[:, 1], qp[:, 3] - qp[:, 1])
+    fn4 = np.cross(qp[:, 3] - qp[:, 1], qp[:, 0] - qp[:, 1])
+    d13 = (fn3 * fn4).sum(1) / np.maximum(np.linalg.norm(fn3, axis=1) * np.linalg.norm(fn4, axis=1), 1e-12)
+    return np.minimum(d02, d13)
 
 
 def _quad_vnormals(X: np.ndarray, qf: np.ndarray) -> np.ndarray:
@@ -325,11 +358,11 @@ def _shrinkwrap_limit(V: np.ndarray, qf: np.ndarray, v_rings, v_opp, val: np.nda
             delta[bad_v] = 0.0
         Vc = Vc + delta
 
-    # Phase 4: Final local untangle until zero folded quads remain
-    for _ in range(40):
+    # Phase 4: Final local untangle until zero folded/bowtie quads remain (damped 1-ring relax + outward-oriented planarization)
+    for it_u in range(120):
         df = _quad_flatness(Vc, qf)
-        bad_f = df < 0.08
-        if not bad_f.any():
+        bad_f = np.where(df < (0.05 if it_u < 60 else 0.0))[0]
+        if not len(bad_f):
             break
         bad_v = np.zeros(nv, bool)
         for k in range(4):
@@ -338,7 +371,35 @@ def _shrinkwrap_limit(V: np.ndarray, qf: np.ndarray, v_rings, v_opp, val: np.nda
         avg = np.zeros_like(Vc)
         np.add.at(avg, src_e, Vc[dst_e])
         avg /= deg
-        Vc[bad_v] = Vc[bad_v] + 0.55 * (avg[bad_v] - Vc[bad_v])
+        Vc[bad_v] = Vc[bad_v] + 0.40 * (avg[bad_v] - Vc[bad_v])
+        if it_u >= 15:
+            df2 = _quad_flatness(Vc, qf)
+            still = np.where(df2 < 0.0)[0]
+            if len(still):
+                vn_u = _quad_vnormals(Vc, qf)
+                for fi in still:
+                    ids = qf[fi]
+                    P = Vc[ids]
+                    c = P.mean(0)
+                    _, _, vt = np.linalg.svd(P - c, full_matrices=False)
+                    n = vt[2]
+                    n_ref = vn_u[ids].mean(0)
+                    if np.linalg.norm(n_ref) > 1e-9 and float(n @ n_ref) < 0.0:
+                        n = -n
+                    P_flat = P - 0.5 * np.outer((P - c) @ n, n)
+                    d = P_flat - c
+                    e1 = d[0] - (d[0] @ n) * n
+                    if np.linalg.norm(e1) < 1e-9:
+                        e1 = vt[0]
+                    e1 /= np.linalg.norm(e1)
+                    e2 = np.cross(n, e1)
+                    r = max(float(np.linalg.norm(d, axis=1).mean()), 1e-4)
+                    # Always arrange (0,1,2,3) CCW about outward normal `n`
+                    target = np.array([
+                        c + r * (np.cos(k * np.pi / 2.0) * e1 + np.sin(k * np.pi / 2.0) * e2)
+                        for k in range(4)
+                    ])
+                    Vc[ids] = 0.65 * P_flat + 0.35 * target
 
     n_flip = int((_quad_flatness(Vc, qf) < 0.0).sum())
     return Vc, {"loc": loc, "closest": closest, "cid": cid, "sid": sid, "d2": d2, "flipped_quads": n_flip}
@@ -763,22 +824,100 @@ def _build_closed_brep(V: np.ndarray, V_lim: np.ndarray, qf: np.ndarray, he: dic
     return brep, len(packed)
 
 
-def _measure_surface_deviation(patches: np.ndarray, loc, closest, cid, sid, d2, max_samples: int = 8000) -> dict:
-    u = np.linspace(0.0, 1.0, 3)
-    Bu = np.column_stack([(1 - u) ** 3, 3 * u * (1 - u) ** 2, 3 * u ** 2 * (1 - u), u ** 3])
-    grid = np.einsum("ai,fijk,bj->fabk", Bu, patches, Bu).reshape(-1, 3)
-    if len(grid) > max_samples:
-        rng = np.random.default_rng(0)
-        grid = grid[rng.choice(len(grid), size=max_samples, replace=False)]
-    errs = np.empty(len(grid), np.float64)
-    for i, p in enumerate(grid):
+def _measure_surface_deviation(patches: np.ndarray, ref_mesh: trimesh.Trimesh, loc, closest, cid, sid, d2,
+                               eval_mesh: trimesh.Trimesh | None = None) -> dict:
+    """Bidirectional surface deviation between evaluated NURBS patches and `ref_mesh`.
+    Uses full vertex sets on both sides via vtkStaticCellLocator so missing pockets/slits are caught."""
+    pv_m = eval_mesh if eval_mesh is not None else _eval_patches_mesh(patches, steps=4)
+    n2m = np.empty(len(pv_m.vertices), np.float64)
+    for i, p in enumerate(pv_m.vertices):
         loc.FindClosestPoint(p.tolist(), closest, cid, sid, d2)
-        errs[i] = np.sqrt(float(d2))
+        n2m[i] = np.sqrt(float(d2))
+
+    n_loc = vtk.vtkStaticCellLocator()
+    n_loc.SetDataSet(sp._trimesh_to_vtk(pv_m))
+    n_loc.BuildLocator()
+    ref_v = np.asarray(ref_mesh.vertices, np.float64)
+    m2n = np.empty(len(ref_v), np.float64)
+    cl2 = [0.0, 0.0, 0.0]
+    cid2 = vtk.reference(0)
+    sid2 = vtk.reference(0)
+    d2_2 = vtk.reference(0.0)
+    for i, p in enumerate(ref_v):
+        n_loc.FindClosestPoint(p.tolist(), cl2, cid2, sid2, d2_2)
+        m2n[i] = np.sqrt(float(d2_2))
+
     return {
-        "p50_mm": round(float(np.median(errs)), 4),
-        "p95_mm": round(float(np.percentile(errs, 95)), 4),
-        "max_mm": round(float(errs.max()), 4),
+        "p50_mm": round(float(np.median(n2m)), 4),
+        "p95_mm": round(float(np.percentile(n2m, 95)), 4),
+        "p99_mm": round(float(np.percentile(n2m, 99)), 4),
+        "max_mm": round(float(n2m.max()), 4),
+        "m2n_p50_mm": round(float(np.median(m2n)), 4),
+        "m2n_p95_mm": round(float(np.percentile(m2n, 95)), 4),
+        "m2n_p99_mm": round(float(np.percentile(m2n, 99)), 4),
+        "m2n_max_mm": round(float(m2n.max()), 4),
+        "m2n_over_008_count": int((m2n > 0.08).sum()),
+        "n2m_over_008_count": int((n2m > 0.08).sum()),
+        "ref_verts": int(len(ref_v)),
     }
+
+
+def _allocate_quads(parts: list[trimesh.Trimesh], total_quads: int) -> list[int]:
+    """Distribute `total_quads` proportionally across components without exploding small multi-part budgets."""
+    n = len(parts)
+    if n == 1:
+        return [int(total_quads)]
+    areas = np.array([max(float(p.area), 1e-6) for p in parts], np.float64)
+    total_area = float(areas.sum())
+    min_q = max(128, min(600, int(total_quads) // max(2 * n, 1)))
+    rem = max(0, int(total_quads) - n * min_q)
+    return [int(min_q + round(rem * (a / total_area))) for a in areas]
+
+
+def _check_shell_accounting(metal_mesh: trimesh.Trimesh) -> tuple[list[trimesh.Trimesh], list[dict]]:
+    """Enumerate every connected component before filtering, attempt bounded repair on open shells, and
+    refuse to silently discard any significant non-watertight component."""
+    raw_parts = metal_mesh.split(only_watertight=False)
+    if not raw_parts:
+        raw_parts = [metal_mesh]
+    raw_parts = [p for p in raw_parts if len(p.faces) >= 4 and p.area > 1e-4]
+    if not raw_parts:
+        raise ValueError("No non-degenerate metal components found to convert")
+    manifest, usable, unrepairable = [], [], []
+    tot_area = sum(float(p.area) for p in raw_parts)
+    for ci, comp in enumerate(raw_parts):
+        c = comp.copy()
+        sp._ensure_outward(c)
+        repaired = False
+        if not c.is_watertight:
+            c, repaired = sp._repair_watertight(c)
+            sp._ensure_outward(c)
+        open_e, nm_e = sp._edge_topology(c)
+        vol = sp._signed_volume(c)
+        info = {
+            "component": ci,
+            "faces": int(len(c.faces)),
+            "area_mm2": round(float(c.area), 4),
+            "area_share": round(float(c.area) / max(tot_area, 1e-9), 4),
+            "watertight": bool(c.is_watertight),
+            "repaired": bool(repaired),
+            "open_edges": int(open_e),
+            "nonmanifold_edges": int(nm_e),
+            "signed_volume_mm3": round(float(vol), 4),
+            "bounds": np.round(c.bounds, 3).tolist(),
+        }
+        manifest.append(info)
+        if c.is_watertight and open_e == 0 and nm_e == 0 and vol > 0:
+            usable.append(c)
+        else:
+            unrepairable.append(info)
+    if unrepairable:
+        bad_desc = "; ".join(
+            f"comp#{u['component']} area={u['area_mm2']}mm2 ({u['area_share']*100:.1f}%) open={u['open_edges']} nm={u['nonmanifold_edges']} vol={u['signed_volume_mm3']}"
+            for u in unrepairable
+        )
+        raise RuntimeError(f"Refusing to discard open/non-manifold metal shell(s): {bad_desc}")
+    return usable, manifest
 
 
 def _eval_patches_mesh(patches: np.ndarray, steps: int = 3) -> trimesh.Trimesh:
@@ -810,36 +949,47 @@ def mesh_to_nurbs_breps(metal_mesh: trimesh.Trimesh, total_quads: int = 60000,
     """Convert a closed watertight triangle mesh (single or multiple disconnected shells) into real,
     closed, solid, valid degree (3, 3) openNURBS Brep polysurface(s)."""
     t0 = time.time()
-    parts = metal_mesh.split(only_watertight=True)
-    if not parts:
-        parts = [metal_mesh]
-    parts = [p for p in parts if len(p.faces) >= 4 and p.area > 1e-4]
-    total_area = sum(float(p.area) for p in parts)
+    parts, shell_manifest = _check_shell_accounting(metal_mesh)
+    quad_alloc = _allocate_quads(parts, total_quads)
 
     breps = []
     previews = []
     tot_quads = tot_faces = tot_flipped = 0
-    dev_p50, dev_p95, dev_max = [], [], []
+    tot_m2n_over = tot_n2m_over = 0
+    dev_p50, dev_p95, dev_p99, dev_max = [], [], [], []
+    m2n_p50, m2n_p95, m2n_p99, m2n_max = [], [], [], []
+    eval_vols = []
     all_valid = all_solid = True
+    fallback_unpacked = 0
 
-    for ci, comp in enumerate(parts):
-        share = max(float(comp.area) / max(total_area, 1e-9), 0.05)
-        tq = max(2500, int(round(total_quads * share))) if len(parts) > 1 else int(total_quads)
+    for ci, (comp, tq) in enumerate(zip(parts, quad_alloc)):
         log.info("[mesh-to-nurbs] comp %d/%d: tris=%d area=%.1f target_quads=%d", ci + 1, len(parts), len(comp.faces), comp.area, tq)
         V, qf = _quad_remesh(comp, tq)
         he, v_rings, v_opp, _ = _build_halfedge(len(V), qf)
         val = np.array([len(r) for r in v_rings], int)
         V_sw, loc_info = _shrinkwrap_limit(V, qf, v_rings, v_opp, val, comp, iters=6, max_step_mm=0.05)
-        tot_flipped += int(loc_info.get("flipped_quads", 0))
+        n_flip = int(loc_info.get("flipped_quads", 0))
+        tot_flipped += n_flip
         V_lim, patches = _evaluate_patches(V_sw, qf, he, v_rings, v_opp, val)
-        dev = _measure_surface_deviation(patches, loc_info["loc"], loc_info["closest"], loc_info["cid"], loc_info["sid"], loc_info["d2"])
+        pv_m = _eval_patches_mesh(patches, steps=3)
+        eval_vol = sp._signed_volume(pv_m)
+        eval_vols.append(eval_vol)
+        dev = _measure_surface_deviation(patches, comp, loc_info["loc"], loc_info["closest"], loc_info["cid"], loc_info["sid"], loc_info["d2"], eval_mesh=pv_m)
         dev_p50.append(dev["p50_mm"])
         dev_p95.append(dev["p95_mm"])
+        dev_p99.append(dev["p99_mm"])
         dev_max.append(dev["max_mm"])
+        m2n_p50.append(dev["m2n_p50_mm"])
+        m2n_p95.append(dev["m2n_p95_mm"])
+        m2n_p99.append(dev["m2n_p99_mm"])
+        m2n_max.append(dev["m2n_max_mm"])
+        tot_m2n_over += dev["m2n_over_008_count"]
+        tot_n2m_over += dev["n2m_over_008_count"]
 
         brep, n_faces = _build_closed_brep(V_sw, V_lim, qf, he, val, patches, pack_faces=pack_faces)
         if pack_faces and (brep is None or not brep.IsValid or not brep.IsSolid):
             log.warning("[mesh-to-nurbs] packed Brep invalid; falling back to unpacked bicubic Bezier patches")
+            fallback_unpacked += 1
             brep, n_faces = _build_closed_brep(V_sw, V_lim, qf, he, val, patches, pack_faces=False)
         if brep is None:
             raise RuntimeError(f"openNURBS Brep assembly returned None on component {ci}")
@@ -849,38 +999,92 @@ def mesh_to_nurbs_breps(metal_mesh: trimesh.Trimesh, total_quads: int = 60000,
         tot_faces += n_faces
         breps.append(brep)
         if return_preview:
-            previews.append(_eval_patches_mesh(patches, steps=3))
+            previews.append(pv_m)
+
+    tot_vol = float(sum(eval_vols))
+    positive_vol = all(v > 0 for v in eval_vols)
+    quality_warnings = []
+    if float(np.max(m2n_p95)) > 0.015:
+        quality_warnings.append(f"M->N p95={np.max(m2n_p95):.4f}mm > 0.015mm")
+    if float(np.max(m2n_p99)) > 0.040:
+        quality_warnings.append(f"M->N p99={np.max(m2n_p99):.4f}mm > 0.040mm")
+    if float(np.max(m2n_max)) > 0.080:
+        quality_warnings.append(f"M->N max={np.max(m2n_max):.4f}mm > 0.080mm ({tot_m2n_over} verts)")
+    if fallback_unpacked:
+        quality_warnings.append(f"packed Brep fell back to unpacked patches on {fallback_unpacked} component(s)")
 
     stats = {
         "components": len(breps),
+        "input_components": len(shell_manifest),
+        "skipped_components": 0,
+        "shell_manifest": shell_manifest,
         "quads": int(tot_quads),
         "nurbs_faces": int(tot_faces),
         "packed": bool(pack_faces and tot_faces < tot_quads),
+        "fallback_unpacked": int(fallback_unpacked),
         "flipped_quads": int(tot_flipped),
         "valid": bool(all_valid),
         "solid": bool(all_solid),
+        "positive_volume": bool(positive_vol),
+        "volume_mm3": round(tot_vol, 4),
         "p50_mm": round(float(np.median(dev_p50)), 4),
         "p95_mm": round(float(np.max(dev_p95)), 4),
+        "p99_mm": round(float(np.max(dev_p99)), 4),
         "max_mm": round(float(np.max(dev_max)), 4),
+        "m2n_p50_mm": round(float(np.median(m2n_p50)), 4),
+        "m2n_p95_mm": round(float(np.max(m2n_p95)), 4),
+        "m2n_p99_mm": round(float(np.max(m2n_p99)), 4),
+        "m2n_max_mm": round(float(np.max(m2n_max)), 4),
+        "m2n_over_008_count": int(tot_m2n_over),
+        "n2m_over_008_count": int(tot_n2m_over),
+        "quality_ok": len(quality_warnings) == 0,
+        "quality_warnings": quality_warnings,
         "elapsed_s": round(time.time() - t0, 2),
     }
-    log.info("[mesh-to-nurbs] done in %.2fs | %s", stats["elapsed_s"], stats)
+    log.info("[mesh-to-nurbs] done in %.2fs | %s", stats["elapsed_s"], {k: v for k, v in stats.items() if k != "shell_manifest"})
+    # Hard integrity gate: never publish invalid, non-solid, flipped, or inside-out Breps as success
+    problems = []
+    if not all_valid:
+        problems.append("invalid Brep")
+    if not all_solid:
+        problems.append("non-solid Brep")
+    if not positive_vol:
+        problems.append(f"negative/zero signed volume ({tot_vol:.4f} mm3)")
+    if tot_flipped > 0:
+        problems.append(f"{tot_flipped} flipped/bowtie quad(s)")
+    if problems:
+        raise RuntimeError("Mesh-to-NURBS integrity check failed: " + "; ".join(problems))
     return (breps, stats, previews) if return_preview else (breps, stats)
 
 
 def convert_3dm(mesh_3dm_path: str, out_nurbs_3dm_path: str, total_quads: int = 60000,
                 pack_faces: bool = True, rhino_version: int = 7,
-                preview_cache_path: str | None = None) -> dict:
+                preview_cache_path: str | None = None, metal_ids: set[str] | None = None,
+                lay_flat_xform: np.ndarray | None = None) -> dict:
     """Read a finished `Mesh (Smooth)` .3dm, replace its metal mesh object(s) in-place with real closed
-    solid degree (3, 3) NURBS polysurfaces, keeping all gems, blocks, layers, and materials untouched."""
-    from . import parser
+    solid degree (3, 3) NURBS polysurfaces, keeping all gems, blocks, layers, and materials untouched.
+    When `lay_flat_xform` is provided, QuadriFlow runs in the original axis-aligned orientation (faster,
+    more uniform quads, far less distortion) and the resulting Breps + preview are transformed back to Z=0."""
+    from . import parser, exporter
     model = rhino3dm.File3dm.Read(mesh_3dm_path)
+    if model is None:
+        raise IOError(f"Could not read {mesh_3dm_path}")
     scale = parser.mm_per_unit(model)
     n_mats = len(model.Materials)
+    T_flat = None
+    T_inv = None
+    if lay_flat_xform is not None:
+        arr = np.asarray(lay_flat_xform, dtype=np.float64)
+        if arr.shape == (4, 4) and np.all(np.isfinite(arr)):
+            T_flat = arr
+            T_inv = np.linalg.inv(arr)
 
     def _copy_attrs(src, name_override=None):
         at = rhino3dm.ObjectAttributes()
-        for attr in ("Name", "LayerIndex", "ObjectColor", "ColorSource", "MaterialIndex", "MaterialSource"):
+        for attr in ("Name", "LayerIndex", "ObjectColor", "ColorSource", "MaterialIndex", "MaterialSource",
+                     "PlotColor", "PlotColorSource", "PlotWeight", "PlotWeightSource",
+                     "LinetypeIndex", "LinetypeSource", "Visible", "DisplayOrder", "Mode",
+                     "CastsShadows", "ReceivesShadows", "WireDensity", "Url"):
             try:
                 val = getattr(src, attr)
                 if attr == "MaterialIndex" and not (0 <= val < n_mats):
@@ -888,17 +1092,30 @@ def convert_3dm(mesh_3dm_path: str, out_nurbs_3dm_path: str, total_quads: int = 
                 setattr(at, attr, val)
             except Exception:
                 pass
+        try:
+            for k, v in (src.GetUserStrings() or []):
+                at.SetUserString(k, v)
+        except Exception:
+            pass
         if name_override:
             at.Name = name_override
         return at
 
     metal_objs = []
+    manifest_set = {str(x) for x in metal_ids} if metal_ids else None
     for i in range(len(model.Objects)):
         ob = model.Objects[i]
         if ob.Attributes.IsInstanceDefinitionObject:
             continue
-        lyr = model.Layers[ob.Attributes.LayerIndex].Name if 0 <= ob.Attributes.LayerIndex < len(model.Layers) else ""
-        if isinstance(ob.Geometry, rhino3dm.Mesh) and not any(k in lyr.lower() for k in parser.GEM_KW):
+        if not isinstance(ob.Geometry, rhino3dm.Mesh):
+            continue
+        if manifest_set is not None:
+            is_metal = str(ob.Attributes.Id) in manifest_set
+        else:
+            lyr = model.Layers[ob.Attributes.LayerIndex].Name if 0 <= ob.Attributes.LayerIndex < len(model.Layers) else ""
+            label = f"{lyr} {ob.Attributes.Name or ''}"
+            is_metal = parser._has(label, parser.PRONG_KW) or not parser._has(label, parser.GEM_KW)
+        if is_metal:
             metal_objs.append((ob.Attributes.Id, _copy_attrs(ob.Attributes), ob.Geometry))
 
     if not metal_objs:
@@ -906,51 +1123,120 @@ def convert_3dm(mesh_3dm_path: str, out_nurbs_3dm_path: str, total_quads: int = 
 
     if abs(scale - 1.0) > 1e-6:
         t_mm = rhino3dm.Transform.Scale(rhino3dm.Point3d(0, 0, 0), scale)
-        metal_ids = {oid for oid, _, _ in metal_objs}
+        m_ids = {oid for oid, _, _ in metal_objs}
         for i in range(len(model.Objects)):
             ob = model.Objects[i]
-            if ob.Attributes.IsInstanceDefinitionObject or ob.Attributes.Id in metal_ids:
+            if ob.Attributes.IsInstanceDefinitionObject or ob.Attributes.Id in m_ids:
                 continue
-            ob.Geometry.Transform(t_mm)
+            if not ob.Geometry.Transform(t_mm):
+                raise IOError(f"Failed to scale object {ob.Attributes.Id} into millimetres")
         model.Settings.ModelUnitSystem = rhino3dm.UnitSystem.Millimeters
 
     all_stats = []
     new_breps = []
     pv_meshes = []
+    rh_flat = exporter._rh_xform(T_flat, 1.0) if T_flat is not None else None
     for oid, attrs, rm in metal_objs:
         tm, _ = parser.geometry_to_mesh(rm, scale)
         if tm is None or not len(tm.faces):
-            continue
+            raise ValueError(f"Metal mesh object {oid} yielded no triangles")
+        if T_inv is not None:
+            tm = tm.copy()
+            tm.apply_transform(T_inv)
         if preview_cache_path:
             breps, st, prevs = mesh_to_nurbs_breps(tm, total_quads=total_quads, pack_faces=pack_faces, return_preview=True)
+            if T_flat is not None:
+                for pm in prevs:
+                    pm.apply_transform(T_flat)
             pv_meshes.extend(prevs)
         else:
             breps, st = mesh_to_nurbs_breps(tm, total_quads=total_quads, pack_faces=pack_faces)
+        if rh_flat is not None:
+            for b in breps:
+                if not b.Transform(rh_flat):
+                    raise IOError("Failed to transform NURBS Brep back into lay_flat pose")
         all_stats.append(st)
         for bi, b in enumerate(breps):
             nm = (attrs.Name or "MeshToNURBS metal") + (f" #{bi + 1}" if len(breps) > 1 else "")
             new_breps.append((b, _copy_attrs(attrs, name_override=nm)))
 
+    n_before = len(model.Objects)
     for oid, _, _ in metal_objs:
         model.Objects.Delete(oid)
+    if len(model.Objects) != n_before - len(metal_objs):
+        raise IOError("Failed to delete original metal mesh object(s) before inserting NURBS Breps")
     for b, at in new_breps:
         model.Objects.AddBrep(b, at)
 
-    if not model.Write(out_nurbs_3dm_path, int(rhino_version)):
-        raise IOError("Failed to write mesh_to_nurbs .3dm")
-    if preview_cache_path and pv_meshes:
-        comb = pv_meshes[0] if len(pv_meshes) == 1 else trimesh.util.concatenate(pv_meshes)
-        np.savez(preview_cache_path, v=np.asarray(comb.vertices, np.float32), f=np.asarray(comb.faces, np.uint32))
+    tmp_3dm = out_nurbs_3dm_path + ".part"
+    tmp_pv = (preview_cache_path + ".part.npz") if preview_cache_path else None
+    readback_problems = []
+    try:
+        if not model.Write(tmp_3dm, int(rhino_version)):
+            raise IOError("Failed to write mesh_to_nurbs .3dm")
+        # Mandatory read-back verification before publishing the output file
+        back = rhino3dm.File3dm.Read(tmp_3dm)
+        if back is None:
+            raise IOError("Read-back failed: written mesh_to_nurbs .3dm cannot be reopened")
+        if back.ArchiveVersion != int(rhino_version) * 10:
+            readback_problems.append(f"archive={back.ArchiveVersion // 10}, wanted={rhino_version}")
+        if back.Settings.ModelUnitSystem != rhino3dm.UnitSystem.Millimeters:
+            readback_problems.append(f"units={back.Settings.ModelUnitSystem.name}, expected=Millimeters")
+        expected_faces = sum(s["nurbs_faces"] for s in all_stats)
+        back_breps = [o.Geometry for o in back.Objects if isinstance(o.Geometry, rhino3dm.Brep) and not o.Attributes.IsInstanceDefinitionObject]
+        bad_back = [idx for idx, b in enumerate(back_breps) if not (b.IsValid and b.IsSolid)]
+        if len(back_breps) < len(new_breps):
+            readback_problems.append(f"brep_count={len(back_breps)} < expected={len(new_breps)}")
+        if bad_back:
+            readback_problems.append(f"invalid_or_open_breps={bad_back}")
+        # Verify the newly written metal Brep face count matches (last len(new_breps) objects)
+        metal_back_faces = sum(len(o.Geometry.Faces) for o in [model_o for model_o in back.Objects if isinstance(model_o.Geometry, rhino3dm.Brep) and not model_o.Attributes.IsInstanceDefinitionObject][-len(new_breps):])
+        if metal_back_faces != expected_faces:
+            readback_problems.append(f"metal_faces={metal_back_faces} != expected={expected_faces}")
+        if readback_problems:
+            raise RuntimeError("mesh_to_nurbs .3dm read-back verification failed: " + "; ".join(readback_problems))
+
+        os.replace(tmp_3dm, out_nurbs_3dm_path)
+        if preview_cache_path and pv_meshes:
+            comb = pv_meshes[0] if len(pv_meshes) == 1 else trimesh.util.concatenate(pv_meshes)
+            np.savez(tmp_pv, v=np.asarray(comb.vertices, np.float32), f=np.asarray(comb.faces, np.uint32))
+            os.replace(tmp_pv, preview_cache_path)
+    finally:
+        for tp in (tmp_3dm, tmp_pv):
+            if tp and os.path.exists(tp):
+                try:
+                    os.remove(tp)
+                except OSError:
+                    pass
+
+    all_warnings = [w for s in all_stats for w in s["quality_warnings"]]
     combined = {
         "components": sum(s["components"] for s in all_stats),
+        "input_components": sum(s["input_components"] for s in all_stats),
+        "skipped_components": sum(s["skipped_components"] for s in all_stats),
         "quads": sum(s["quads"] for s in all_stats),
         "nurbs_faces": sum(s["nurbs_faces"] for s in all_stats),
         "packed": any(s["packed"] for s in all_stats),
+        "fallback_unpacked": sum(s["fallback_unpacked"] for s in all_stats),
+        "flipped_quads": sum(s["flipped_quads"] for s in all_stats),
         "valid": all(s["valid"] for s in all_stats),
         "solid": all(s["solid"] for s in all_stats),
+        "positive_volume": all(s["positive_volume"] for s in all_stats),
+        "volume_mm3": round(sum(s["volume_mm3"] for s in all_stats), 4),
         "p50_mm": round(float(np.median([s["p50_mm"] for s in all_stats])), 4),
         "p95_mm": round(float(max(s["p95_mm"] for s in all_stats)), 4),
+        "p99_mm": round(float(max(s["p99_mm"] for s in all_stats)), 4),
         "max_mm": round(float(max(s["max_mm"] for s in all_stats)), 4),
+        "m2n_p50_mm": round(float(np.median([s["m2n_p50_mm"] for s in all_stats])), 4),
+        "m2n_p95_mm": round(float(max(s["m2n_p95_mm"] for s in all_stats)), 4),
+        "m2n_p99_mm": round(float(max(s["m2n_p99_mm"] for s in all_stats)), 4),
+        "m2n_max_mm": round(float(max(s["m2n_max_mm"] for s in all_stats)), 4),
+        "m2n_over_008_count": sum(s["m2n_over_008_count"] for s in all_stats),
+        "n2m_over_008_count": sum(s["n2m_over_008_count"] for s in all_stats),
+        "quality_ok": len(all_warnings) == 0,
+        "quality_warnings": all_warnings,
+        "readback_ok": True,
+        "readback_problems": [],
         "elapsed_s": round(sum(s["elapsed_s"] for s in all_stats), 2),
         "file_mb": round(os.path.getsize(out_nurbs_3dm_path) / 1e6, 2),
     }

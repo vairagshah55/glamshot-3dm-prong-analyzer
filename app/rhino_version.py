@@ -5,7 +5,7 @@ import os
 
 import rhino3dm
 
-SUPPORTED = (5, 6, 7)            # the versions rhino3dm can write; newer Rhino opens all of them
+SUPPORTED = (5, 6, 7, 8)         # the versions rhino3dm can write; newer Rhino opens all older ones
 
 
 def _summary(model: rhino3dm.File3dm) -> dict:
@@ -19,7 +19,7 @@ def _summary(model: rhino3dm.File3dm) -> dict:
 
 
 def resave(src: str, version: int, dst: str | None = None) -> list[str]:
-    """Write `src` as Rhino <version> (5, 6 or 7) to `dst`, or over `src` itself when dst is None.
+    """Write `src` as Rhino <version> (5, 6, 7 or 8) to `dst`, or over `src` itself when dst is None.
     Returns what differs when the new file is read back (empty list: nothing lost). Raises if it cannot be written,
     in which case the destination is left as it was."""
     if version not in SUPPORTED:

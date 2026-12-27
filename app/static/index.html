@@ -272,7 +272,7 @@ button:focus-visible{outline:2px solid var(--gold-500);outline-offset:2px}
 <label>Head finish</label>
 <select name="finish"><option value="dome">Domed (flat to the table)</option><option value="flush">Flush with crown (angled)</option></select>
 <div class="sec"><i>3</i>Output</div><label>Save .3dm as</label>
-<select name="rhino_version" title="Older versions also open in newer Rhino. Pick the oldest Rhino that has to open the file."><option value="7" selected>Rhino 7 (opens in 7 and 8)</option><option value="6">Rhino 6 (opens in 6, 7 and 8)</option><option value="5">Rhino 5 (opens in 5 and newer)</option></select>
+<select name="rhino_version" title="Older versions also open in newer Rhino. Pick the oldest Rhino that has to open the file."><option value="8">Rhino 8 (opens in 8 and newer)</option><option value="7" selected>Rhino 7 (opens in 7 and 8)</option><option value="6">Rhino 6 (opens in 6, 7 and 8)</option><option value="5">Rhino 5 (opens in 5 and newer)</option></select>
 <div id="layerH" style="display:none"><label>Per stone group</label>
 <div class="dim" style="font-size:12px;color:#777;margin-bottom:4px">Height in mm (blank = same as above) · stone size in % · what stays fixed when the size changes</div>
 <div id="layerHBox" class="opts"></div></div>
@@ -503,13 +503,15 @@ function makeView(host){
   const HI_PR = Math.min(Math.max(devicePixelRatio,2),3), LO_PR = 1;
   const setPR = hi => { if (v.hi === hi) return; v.hi = hi; r.setPixelRatio(hi ? HI_PR : LO_PR); r.setSize(host.clientWidth, host.clientHeight, false); v.dirty = true; };
   // while the model is being turned or zoomed draw at 1x so it stays smooth; sharp 2-3x supersampling returns when it stops
-  controls.addEventListener("start", () => { clearTimeout(v.still); setPR(false); });
+  controls.addEventListener("start", () => { clearTimeout(v.still); v.customNear = false; setPR(false); });
   controls.addEventListener("end", () => { clearTimeout(v.still); v.still = setTimeout(() => setPR(true), 350); });
-  r.domElement.addEventListener("wheel", () => { setPR(false); clearTimeout(v.still); v.still = setTimeout(() => setPR(true), 450); }, {passive:true});
+  r.domElement.addEventListener("wheel", () => { v.customNear = false; setPR(false); clearTimeout(v.still); v.still = setTimeout(() => setPR(true), 450); }, {passive:true});
   (function loop(){ requestAnimationFrame(loop); const moved = controls.update();
     const dist = Math.max(cam.position.distanceTo(controls.target), 1e-3);       // clip planes follow the zoom: no cut-away when close
-    const nr = Math.max(dist / 300, 0.003), fr = Math.max(dist * 30, (v.radius || 20) * 20);
-    if (Math.abs(nr - cam.near) > cam.near * 0.02 || Math.abs(fr - cam.far) > cam.far * 0.02) { cam.near = nr; cam.far = fr; cam.updateProjectionMatrix(); v.dirty = true; }
+    if (!v.customNear) {
+      const nr = Math.max(dist / 300, 0.003), fr = Math.max(dist * 30, (v.radius || 20) * 20);
+      if (Math.abs(nr - cam.near) > cam.near * 0.02 || Math.abs(fr - cam.far) > cam.far * 0.02) { cam.near = nr; cam.far = fr; cam.updateProjectionMatrix(); v.dirty = true; }
+    }
     if (moved || v.dirty) { d.position.copy(cam.position); rim.position.copy(controls.target).multiplyScalar(2).sub(cam.position); rim.target.position.copy(controls.target); r.render(scene,cam); v.dirty=false; if (v.after) v.after(); } })();
   return v;
 }
@@ -537,15 +539,39 @@ function show(id, items, frame){
   return v;
 }
 
+function copyCamera(src, dst){
+  if (!src || !dst) return;
+  dst.cam.up.copy(src.cam.up);
+  dst.cam.position.copy(src.cam.position);
+  dst.cam.quaternion.copy(src.cam.quaternion);
+  dst.controls.target.copy(src.controls.target);
+  dst.customNear = !!src.customNear;
+  if (dst.cam.near !== src.cam.near || dst.cam.far !== src.cam.far) {
+    dst.cam.near = src.cam.near; dst.cam.far = src.cam.far; dst.cam.updateProjectionMatrix();
+  }
+  dst.dirty = true;
+}
+function syncViewOnce(a, b){
+  if (!a || !b) return;
+  const prevLock = a._linkLock;
+  a._linkLock = b._linkLock = true;
+  const wasDamp = b.controls.enableDamping;
+  b.controls.enableDamping = false;
+  copyCamera(a, b);
+  b.controls.update();
+  copyCamera(a, b);
+  b.controls.enableDamping = wasDamp;
+  a._linkLock = b._linkLock = !!prevLock;
+}
 function syncCameras(a,b){
-  b.cam.position.copy(a.cam.position); b.cam.quaternion.copy(a.cam.quaternion);
-  b.cam.near = a.cam.near; b.cam.far = a.cam.far; b.cam.updateProjectionMatrix();
-  b.controls.target.copy(a.controls.target); b.controls.update(); b.dirty = true;
-  let lock=false;
-  const link=(s,t)=>s.controls.addEventListener("change",()=>{ if(lock)return; lock=true;
-    t.cam.position.copy(s.cam.position); t.cam.quaternion.copy(s.cam.quaternion); t.controls.target.copy(s.controls.target);
-    if (t.cam.near !== s.cam.near || t.cam.far !== s.cam.far) { t.cam.near = s.cam.near; t.cam.far = s.cam.far; t.cam.updateProjectionMatrix(); }
-    t.dirty=true; lock=false; });
+  if (!a || !b) return;
+  syncViewOnce(a, b);
+  const link=(s,t)=>s.controls.addEventListener("change",()=>{
+    if (s._linkLock || t._linkLock) return;
+    s._linkLock = t._linkLock = true;
+    copyCamera(s, t);
+    s._linkLock = t._linkLock = false;
+  });
   if(!a._linked){ link(a,b); link(b,a); a._linked=true; }
 }
 
@@ -597,7 +623,8 @@ const sig = it => { if (it._sig) return it._sig; it.geo.computeBoundingBox(); co
   return it._sig = [b.min.x,b.min.y,b.min.z,b.max.x,b.max.y,b.max.z].map(q).join(","); };
 const TRIMMAT = new THREE.MeshStandardMaterial({color:0x19b6a4, emissive:0x0a6b60, emissiveIntensity:0.5, metalness:0.4, roughness:0.35, side:THREE.DoubleSide});
 const SHOW = {GEM:true, PRONG:true, STATIC:true};
-let LOOK = "polished", EDGES = false, TRIS = false, TOOL = null, SRC = "mesh", JOB = null, MESH_ITEMS = null, M2N_ITEMS = null, M2N_TIMER = null, NURBS_ITEMS = null, DEV_STATS = null;
+let LOOK = "polished", EDGES = false, TRIS = false, TOOL = null, SRC = "mesh", JOB = null, MESH_ITEMS = null, M2N_ITEMS = null, M2N_TIMER = null, M2N_TICK = null, M2N_TITLE_TIMER = null, M2N_ABORT = null, M2N_GEN = 0, FILE_GEN = 0, SUBMIT_GEN = 0, SRC_GEN = 0, CMP_GEN = 0, NURBS_ITEMS = null, DEV_STATS = null;
+const M2N_TITLE0 = document.title;
 const HIDDEN = new Set(), PCOL = new Map(); let SOLO = null;
 const visibleFor = it => SHOW[it.kind] !== false && !HIDDEN.has(it.id) && (SOLO == null || it.id === SOLO);
 // ---- separate (exploded) view: every part is pulled apart from its stone, nothing is hidden --------------------------
@@ -806,9 +833,13 @@ function setView(kind){
   }
   v.controls.target.copy(c); v.cam.position.copy(c).addScaledVector(dir, dist);
   if (r) {   // side view: clip away the neighbouring metal that sits between the camera and this stone
+    v.customNear = (kind === "side");
     v.cam.near = kind === "side" ? Math.max(dist - r*1.5, 0.01) : Math.max(r/200, 0.01);
     v.cam.far = dist + r*20; v.cam.updateProjectionMatrix(); }
-  v.controls.update(); v.dirty = true; if (views.v2) views.v2.dirty = true;
+  else v.customNear = false;
+  v.controls.update();
+  if (views.v2) syncViewOnce(v, views.v2);
+  v.dirty = true; if (views.v2) views.v2.dirty = true;
 }
 
 function setupStones(){
@@ -945,6 +976,8 @@ function applySuggest(sg){
 }
 
 file.onchange = async () => {
+  const fgen = ++FILE_GEN;
+  ++SUBMIT_GEN;
   RES_H = {}; RES_FIT = {}; $("stoneCols").innerHTML = ""; $("sug").style.display = "none";
   cancelAnimationFrame(_anim); EXPL = 0; $("explode").classList.remove("on"); $("explode").textContent = "Separate parts";
   $("dl").style.display="none"; $("b").disabled = true; showAnalysis(null);
@@ -958,12 +991,15 @@ file.onchange = async () => {
   startLoad("v1", "Uploading file…", file.files[0].name);
   try {
     const r = await post("/api/preview", fd, pct => {
+      if (fgen !== FILE_GEN) return;
       if (pct < 100) setLoad("Uploading file…", file.files[0].name, pct);
       else setLoad("Reading geometry…", "Converting NURBS surfaces to meshes. The first time a large file is opened this can take 30–60 s; the same file opens much faster afterwards.");
     });
+    if (fgen !== FILE_GEN) return;
     const j = r.json; if(!r.ok) throw new Error(j.detail||r.status);
     setLoad("Building 3D view…", "");
     await new Promise(r => setTimeout(r, 30));
+    if (fgen !== FILE_GEN) return;
     for (const o of j.objects) ORIG.set(o.i, {id:o.i, name:o.name, layer:o.layer, kind:o.kind, color:o.color, geo:buildGeometry(o)});
     j.objects.length = 0;                      // free the base64 payload
     endLoad();
@@ -978,23 +1014,29 @@ file.onchange = async () => {
     msg(`Detected: ${c.GEM} gem(s), ${c.PRONG} prong(s), ${c.STATIC} other.` + (c.PRONG? "" : "\nNo prongs detected — name layers 'prong'/'claw' and gems 'gem'/'diamond'.")
         + (j.skipped? `\n${j.skipped} object(s) have no mesh and aren't shown.`:""));
     $("b").disabled = false;
-  } catch(e){ endLoad(); msg("Error: "+e.message); }
+  } catch(e){ if (fgen === FILE_GEN) { endLoad(); msg("Error: "+e.message); } }
 };
 
 $("f").onsubmit = async e => {
-  e.preventDefault(); setBusy(true, "Trimming…"); $("dl").style.display="none"; $("dlMeshNurbs").style.display="none"; $("dlStep").style.display="none"; $("dlNurbs").style.display="none";
-  if (M2N_TIMER) { clearInterval(M2N_TIMER); M2N_TIMER = null; }
+  e.preventDefault();
+  const sgen = ++SUBMIT_GEN;
+  const fgen = FILE_GEN;
+  resetNurbs(false);
+  setBusy(true, "Trimming…"); $("dl").style.display="none"; $("dlMeshNurbs").style.display="none"; $("dlStep").style.display="none"; $("dlNurbs").style.display="none";
   const runOcct = !!$("f").nurbs.checked;
   msg("Processing… creating smooth unified mesh" + (runOcct ? " (+ legacy OpenCascade NURBS, several minutes)." : "; Mesh → NURBS will launch automatically right after."));
   startLoad("v2", "Sending to server…", "");
   try {
     const r = await post("/api/process", new FormData($("f")), pct => {
+      if (sgen !== SUBMIT_GEN || fgen !== FILE_GEN) return;
       if (pct < 100) setLoad("Uploading file…", "", pct);
       else setLoad("Trimming prongs…", "Cutting each prong along its stone's table normal, rounding the tips and rebuilding the file.");
     });
+    if (sgen !== SUBMIT_GEN || fgen !== FILE_GEN) return;
     const j = r.json; if(!r.ok) throw new Error(j.detail||r.status);
     setLoad("Building result view…", "");
     await new Promise(r => setTimeout(r, 30));
+    if (sgen !== SUBMIT_GEN || fgen !== FILE_GEN) return;
     // result = the original geometry, with each trimmed prong swapped for its new mesh
     const items = new Map(ORIG);
     const fresh = [];
@@ -1051,9 +1093,13 @@ $("f").onsubmit = async e => {
       + (nb.mesh_only.length ? `. ${nb.mesh_only.length} part(s) were stretched in the mesh file only` : "") + ".\n";
     msg(`Trimmed ${rep.trimmed} prong(s); left ${rep.untouched} untouched:\n` + fit + extra +
         Object.entries(why).sort((a,b)=>b[1]-a[1]).map(([k,n])=>`• ${n} × ${nice[k]||k}`).join("\n"));
-    startMeshToNurbs(j.job);
-  } catch(err){ endLoad(); msg("Error: "+err.message); }
-  setBusy(false);
+    if (rep.smooth_metal_failed || rep.degraded) {
+      msg($("msg").textContent + "\n⚠ Metal smoothing failed; skipped automatic Mesh → NURBS conversion on the degraded fallback mesh.");
+    } else {
+      startMeshToNurbs(j.job);
+    }
+  } catch(err){ if (sgen === SUBMIT_GEN && fgen === FILE_GEN) { endLoad(); msg("Error: "+err.message); } }
+  if (sgen === SUBMIT_GEN && fgen === FILE_GEN) setBusy(false);
 };
 
 // ======================================================================================================================
@@ -1275,7 +1321,12 @@ $("partsBtn").onclick = () => { $("parts").hidden = !$("parts").hidden; $("parts
 
 // ---- Result source: mesh or NURBS ----------------------------------------------------------------------------------
 function resetNurbs(canNurbs){
+  ++M2N_GEN; ++SRC_GEN; ++CMP_GEN;
   if (M2N_TIMER) { clearInterval(M2N_TIMER); M2N_TIMER = null; }
+  if (M2N_TICK) { clearInterval(M2N_TICK); M2N_TICK = null; }
+  if (M2N_TITLE_TIMER) { clearTimeout(M2N_TITLE_TIMER); M2N_TITLE_TIMER = null; }
+  if (M2N_ABORT) { try { M2N_ABORT.abort(); } catch (_) {} M2N_ABORT = null; }
+  document.title = M2N_TITLE0;
   if (M2N_ITEMS) M2N_ITEMS.forEach(disposeIt);
   M2N_ITEMS = null;
   if (NURBS_ITEMS) NURBS_ITEMS.forEach(disposeIt);
@@ -1284,7 +1335,10 @@ function resetNurbs(canNurbs){
   for (const b of $("srcTog").querySelectorAll("button")) b.classList.toggle("on", b.dataset.src === "mesh");
   const m2nBtn = $("srcTog").querySelector('[data-src="m2n"]');
   m2nBtn.disabled = true; m2nBtn.textContent = "Mesh → NURBS";
-  $("dlMeshNurbs").style.display = "none";
+  const dlm = $("dlMeshNurbs");
+  delete dlm.dataset.busy;
+  dlm.removeAttribute("href");
+  dlm.style.opacity = ""; dlm.style.pointerEvents = ""; dlm.style.display = "none";
   $("srcTog").querySelector('[data-src="nurbs"]').disabled = !canNurbs;
   $("cmpBtn").disabled = !canNurbs;
   $("look").querySelector('[value="dev"]').disabled = true;
@@ -1292,65 +1346,113 @@ function resetNurbs(canNurbs){
   clearMeasure(views.v2); renderParts();
 }
 async function startMeshToNurbs(job){
+  const gen = ++M2N_GEN;
+  if (M2N_TIMER) { clearInterval(M2N_TIMER); M2N_TIMER = null; }
+  if (M2N_TICK) { clearInterval(M2N_TICK); M2N_TICK = null; }
+  if (M2N_TITLE_TIMER) { clearTimeout(M2N_TITLE_TIMER); M2N_TITLE_TIMER = null; }
+  if (M2N_ABORT) { try { M2N_ABORT.abort(); } catch (_) {} }
+  const ac = new AbortController(); M2N_ABORT = ac;
   const btn = $("srcTog").querySelector('[data-src="m2n"]');
   btn.disabled = true; btn.textContent = "Mesh → NURBS ⟳";
   const dlm = $("dlMeshNurbs");
-  const T0 = Date.now(), TITLE0 = document.title;
+  const T0 = Date.now();
   const clock = () => { const sec = Math.round((Date.now() - T0) / 1000); return Math.floor(sec / 60) + ":" + String(sec % 60).padStart(2, "0"); };
   const label = () => `Editable NURBS file is being prepared automatically… ${clock()} (usually 2\u20135 min). Keep this page open — the download button appears here. ⟳`;
+  const stopTimers = () => {
+    if (M2N_TIMER) { clearInterval(M2N_TIMER); M2N_TIMER = null; }
+    if (M2N_TICK) { clearInterval(M2N_TICK); M2N_TICK = null; }
+    delete dlm.dataset.busy;
+  };
   dlm.removeAttribute("href"); dlm.textContent = label();
   $("msg").textContent += `\n\nThe mesh file is ready. The editable NURBS polysurface file is made from it automatically and takes a few more minutes — watch the grey button under Trim Prongs; it turns blue when the NURBS file can be downloaded.`;
   dlm.dataset.busy = "1";
-  const tick = setInterval(() => { if (dlm.dataset.busy) dlm.textContent = label(); else clearInterval(tick); }, 1000);
+  M2N_TICK = setInterval(() => {
+    if (JOB !== job || M2N_GEN !== gen || !dlm.dataset.busy) { if (M2N_TICK) { clearInterval(M2N_TICK); M2N_TICK = null; } return; }
+    dlm.textContent = label();
+  }, 1000);
   dlm.style.display = "block"; dlm.style.opacity = ".55"; dlm.style.pointerEvents = "none";
   try {
-    const r = await fetch("/api/mesh-to-nurbs/" + job, {method:"POST"});
-    if (!r.ok) { btn.textContent = "Mesh → NURBS (err)"; delete dlm.dataset.busy; dlm.textContent = "Editable NURBS file could not be started"; return; }
-  } catch (e) { btn.textContent = "Mesh → NURBS (err)"; delete dlm.dataset.busy; dlm.textContent = "Editable NURBS file could not be started"; return; }
+    const r = await fetch("/api/mesh-to-nurbs/" + job, {method:"POST", signal: ac.signal});
+    if (JOB !== job || M2N_GEN !== gen) return;
+    if (!r.ok) { stopTimers(); btn.textContent = "Mesh → NURBS (err)"; dlm.textContent = "Editable NURBS file could not be started"; dlm.style.opacity = "1"; return; }
+  } catch (e) {
+    if (JOB !== job || M2N_GEN !== gen || e.name === "AbortError") return;
+    stopTimers(); btn.textContent = "Mesh → NURBS (err)"; dlm.textContent = "Editable NURBS file could not be started"; dlm.style.opacity = "1"; return;
+  }
+  let pollErrs = 0;
   M2N_TIMER = setInterval(async () => {
-    if (JOB !== job) { clearInterval(M2N_TIMER); M2N_TIMER = null; return; }
+    if (JOB !== job || M2N_GEN !== gen) { stopTimers(); return; }
     try {
-      const r = await fetch("/api/mesh-to-nurbs-status/" + job), st = await r.json();
+      const r = await fetch("/api/mesh-to-nurbs-status/" + job, {signal: ac.signal});
+      if (JOB !== job || M2N_GEN !== gen) return;
+      if (r.status === 404) {
+        stopTimers(); btn.textContent = "Mesh → NURBS (expired)";
+        dlm.textContent = "Editable NURBS job expired — please re-run Trim Prongs"; dlm.style.opacity = "1";
+        return;
+      }
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      const st = await r.json();
+      if (JOB !== job || M2N_GEN !== gen) return;
+      pollErrs = 0;
       if (st.status === "done") {
-        clearInterval(M2N_TIMER); M2N_TIMER = null;
+        stopTimers();
         btn.disabled = false; btn.textContent = "Mesh → NURBS ✓";
-        delete dlm.dataset.busy;
         dlm.href = "/api/download-mesh-nurbs/" + job;
         dlm.textContent = "Download trimmed_mesh_to_nurbs.3dm (editable NURBS)";
         dlm.style.opacity = ""; dlm.style.pointerEvents = ""; dlm.style.display = "block";
-        document.title = "✓ NURBS ready — " + TITLE0; setTimeout(() => { document.title = TITLE0; }, 60000);
+        document.title = "✓ NURBS ready — " + M2N_TITLE0;
+        if (M2N_TITLE_TIMER) clearTimeout(M2N_TITLE_TIMER);
+        M2N_TITLE_TIMER = setTimeout(() => { document.title = M2N_TITLE0; M2N_TITLE_TIMER = null; }, 60000);
         dlm.scrollIntoView({block: "nearest", behavior: "smooth"});
         const s = st.stats || {};
-        $("msg").textContent += `\nMesh → NURBS ready: ${s.quads} quads → ${s.nurbs_faces} smooth C² NURBS face(s), solid=${s.solid}, valid=${s.valid}, err p50=${s.p50_mm} mm / p95=${s.p95_mm} mm (${s.file_mb} MB, ${s.elapsed_s}s).`;
+        const bidi = s.m2n_p95_mm != null ? `, M→N p95=${s.m2n_p95_mm} / max=${s.m2n_max_mm} mm` : "";
+        const warn = (s.quality_warnings && s.quality_warnings.length) ? `\n  Quality notes: ${s.quality_warnings.join("; ")}.` : "";
+        $("msg").textContent += `\nMesh → NURBS ready: ${s.quads} quads → ${s.nurbs_faces} smooth C² NURBS face(s), solid=${s.solid}, valid=${s.valid}, flipped=${s.flipped_quads ?? 0}, err p50=${s.p50_mm} / p95=${s.p95_mm} mm${bidi} (${s.file_mb} MB, ${s.elapsed_s}s).${warn}`;
       } else if (st.status === "error") {
-        clearInterval(M2N_TIMER); M2N_TIMER = null;
-        btn.textContent = "Mesh → NURBS (failed)"; delete dlm.dataset.busy; dlm.textContent = "Editable NURBS file failed — see message above";
+        stopTimers();
+        btn.textContent = "Mesh → NURBS (failed)";
+        dlm.textContent = "Editable NURBS file failed — see message below"; dlm.style.opacity = "1";
         $("msg").textContent += `\nMesh → NURBS failed: ${st.error || "unknown error"}.`;
       }
-    } catch (_) {}
+    } catch (e) {
+      if (JOB !== job || M2N_GEN !== gen || e.name === "AbortError") return;
+      if (++pollErrs >= 5) {
+        stopTimers();
+        btn.textContent = "Mesh → NURBS (conn err)";
+        dlm.textContent = "Lost connection checking NURBS status — see server logs"; dlm.style.opacity = "1";
+        $("msg").textContent += `\nMesh → NURBS status check failed repeatedly (${e.message}).`;
+      }
+    }
   }, 2000);
 }
 async function setSource(s){
   if (!JOB || s === SRC) return;
+  const reqJob = JOB, sgen = ++SRC_GEN;
   if (s === "m2n" && !M2N_ITEMS) {
     startLoad("v2", "Loading Mesh → NURBS…", "Rendering the smooth degree (3, 3) bicubic NURBS polysurface.");
     try {
-      const r = await fetch("/api/preview-mesh-nurbs/" + JOB), j = await r.json(); if (!r.ok) throw new Error(j.detail || r.status);
+      const r = await fetch("/api/preview-mesh-nurbs/" + reqJob), j = await r.json();
+      if (JOB !== reqJob || SRC_GEN !== sgen) return;
+      if (!r.ok) throw new Error(j.detail || r.status);
       M2N_ITEMS = j.objects.map(o => ({id:200000 + o.i, idx:o.i, nurbs:true, name:o.name, layer:o.layer, kind:o.kind, color:o.color, geo:buildGeometry(o)}));
-    } catch (e) { endLoad(); msg("Could not load Mesh → NURBS: " + e.message); return; }
+    } catch (e) { if (JOB === reqJob && SRC_GEN === sgen) { endLoad(); msg("Could not load Mesh → NURBS: " + e.message); } return; }
     endLoad();
   }
   if (s === "nurbs" && !NURBS_ITEMS) {
     startLoad("v2", "Meshing the NURBS result…", "Cutting the exact surfaces into fine triangles so fillets are visible. A few seconds.");
     try {
-      const r = await fetch("/api/preview-nurbs/" + JOB), j = await r.json(); if (!r.ok) throw new Error(j.detail || r.status);
+      const r = await fetch("/api/preview-nurbs/" + reqJob), j = await r.json();
+      if (JOB !== reqJob || SRC_GEN !== sgen) return;
+      if (!r.ok) throw new Error(j.detail || r.status);
       NURBS_ITEMS = j.objects.map(o => ({id:100000 + o.i, idx:o.i, nurbs:true, name:o.name, layer:o.layer, kind:o.kind, color:o.color, geo:buildGeometry(o)}));
-    } catch (e) { endLoad(); msg("Could not load the NURBS result: " + e.message); return; }
+    } catch (e) { if (JOB === reqJob && SRC_GEN === sgen) { endLoad(); msg("Could not load the NURBS result: " + e.message); } return; }
     endLoad();
   }
+  if (JOB !== reqJob || SRC_GEN !== sgen) return;
   SRC = s; HIDDEN.clear(); SOLO = null; clearMeasure(views.v2);
   for (const b of $("srcTog").querySelectorAll("button")) b.classList.toggle("on", b.dataset.src === s);
-  show("v2", s === "nurbs" ? NURBS_ITEMS : (s === "m2n" ? M2N_ITEMS : MESH_ITEMS), false);
+  const v2 = show("v2", s === "nurbs" ? NURBS_ITEMS : (s === "m2n" ? M2N_ITEMS : MESH_ITEMS), false);
+  syncCameras(views.v1, v2);
   highlight(picked); renderParts();
 }
 $("srcTog").onclick = e => { const b = e.target.closest("button"); if (b && !b.disabled) setSource(b.dataset.src); };
@@ -1365,20 +1467,22 @@ $("cmpBtn").onclick = async () => {
   const f = $("refFile").files[0];
   if (!f) { lookInfo("Choose the reference .3dm (for example the hand-finished ring) first."); return; }
   if (!JOB) return;
+  const reqJob = JOB, cgen = ++CMP_GEN;
   $("cmpBtn").disabled = true;
   await setSource("nurbs");
-  if (SRC !== "nurbs") { $("cmpBtn").disabled = false; return; }
+  if (JOB !== reqJob || CMP_GEN !== cgen || SRC !== "nurbs") { $("cmpBtn").disabled = false; return; }
   startLoad("v2", "Uploading reference…", f.name);
   try {
     const fd = new FormData(); fd.append("reference", f);
-    const r = await post("/api/compare/" + JOB, fd, pct => { pct < 100 ? setLoad("Uploading reference…", f.name, pct) : setLoad("Comparing…", "Aligning the two models, then measuring every point. About 20–60 s."); });
+    const r = await post("/api/compare/" + reqJob, fd, pct => { if (JOB !== reqJob || CMP_GEN !== cgen) return; pct < 100 ? setLoad("Uploading reference…", f.name, pct) : setLoad("Comparing…", "Aligning the two models, then measuring every point. About 20–60 s."); });
+    if (JOB !== reqJob || CMP_GEN !== cgen) return;
     if (!r.ok) throw new Error(r.json.detail || r.status);
     for (const it of NURBS_ITEMS) setDev(it.geo, r.json.dev[it.idx]);
     DEV_STATS = r.json.within_pct;
     $("look").querySelector('[value="dev"]').disabled = false;
     LOOK = "dev"; $("look").value = "dev"; highlight(picked); describeLook();
-  } catch (e) { lookInfo("Compare failed: " + esc(e.message)); }
-  endLoad(); $("cmpBtn").disabled = false;
+  } catch (e) { if (JOB === reqJob && CMP_GEN === cgen) lookInfo("Compare failed: " + esc(e.message)); }
+  if (JOB === reqJob && CMP_GEN === cgen) { endLoad(); $("cmpBtn").disabled = false; }
 };
 
 $("shapeBar").querySelector("b").onclick = () => $("shapeBar").classList.toggle("collapsed");

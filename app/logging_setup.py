@@ -9,8 +9,13 @@ LOGGER_NAME = "prong-trimmer"
 
 class _FlushingStreamHandler(logging.StreamHandler):
     def emit(self, record: logging.LogRecord) -> None:
-        super().emit(record)
-        self.flush()
+        if getattr(self.stream, "closed", False):
+            return
+        try:
+            super().emit(record)
+            self.flush()
+        except (ValueError, OSError):
+            pass
 
 
 def configure_logging() -> logging.Logger:

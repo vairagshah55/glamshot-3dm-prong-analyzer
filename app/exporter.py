@@ -1,5 +1,6 @@
 """Write processed prongs back into the original .3dm; everything else is left byte-for-byte as loaded."""
 from __future__ import annotations
+import os
 import numpy as np
 import rhino3dm
 import trimesh
@@ -70,6 +71,15 @@ def export(model: rhino3dm.File3dm, replacements: dict, scale: float, out_path: 
                 continue
             if not ob.Geometry.Transform(t):
                 raise IOError("could not turn the model")
-    if not model.Write(out_path, 7):
-        raise IOError("failed to write .3dm")
+    tmp_path = out_path + ".part"
+    try:
+        if not model.Write(tmp_path, 7):
+            raise IOError("failed to write .3dm")
+        os.replace(tmp_path, out_path)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
     return curves

@@ -5,6 +5,7 @@ and `scipy` (BSD). Produces a single watertight, seamlessly filleted, bore-clean
 hand-finished reference look (`Expected/`), while keeping gems crisp and untouched.
 """
 from __future__ import annotations
+import threading
 import time
 import numpy as np
 import trimesh
@@ -19,10 +20,15 @@ from .logging_setup import get_logger
 log = get_logger()
 
 
-def _trimesh_to_vtk(m: trimesh.Trimesh) -> vtk.vtkPolyData:
+def _trimesh_to_vtk(m: trimesh.Trimesh, double: bool = False) -> vtk.vtkPolyData:
     pd = vtk.vtkPolyData()
     pts = vtk.vtkPoints()
-    pts.SetData(vn.numpy_to_vtk(np.ascontiguousarray(m.vertices, dtype=np.float32), deep=True))
+    if double:
+        pts.SetDataTypeToDouble()
+        arr = np.ascontiguousarray(m.vertices, dtype=np.float64)
+    else:
+        arr = np.ascontiguousarray(m.vertices, dtype=np.float32)
+    pts.SetData(vn.numpy_to_vtk(arr, deep=True))
     pd.SetPoints(pts)
     f = np.ascontiguousarray(m.faces, dtype=np.int64)
     offsets = np.arange(0, (len(f) + 1) * 3, 3, dtype=np.int64)
@@ -44,22 +50,24 @@ def _vtk_to_trimesh(pd: vtk.vtkPolyData) -> trimesh.Trimesh:
     return trimesh.Trimesh(verts, faces, process=False)
 
 
-def _rasterize_occ(mesh: trimesh.Trimesh, origin: np.ndarray, dims: np.ndarray, voxel: float) -> np.ndarray:
-    """Fast C++ scanline voxelization of a closed mesh -> bool array shaped (Z, Y, X). `mesh` may be a trimesh or an
-    already converted vtkPolyData."""
-    pd = mesh if isinstance(mesh, vtk.vtkPolyData) else _trimesh_to_vtk(mesh)
+def _rasterize_occ_extent(mesh, global_origin: np.ndarray, ext6, voxel: float) -> np.ndarray:
+    """Scanline voxelization on a canonical global lattice: `global_origin` stays fixed across tiles while
+    `ext6 = (x0, x1, y0, y1, z0, z1)` selects the integer sub-extent. Guarantees identical inside/outside
+    answers in overlapping tile regions."""
+    pd = mesh if isinstance(mesh, vtk.vtkPolyData) else _trimesh_to_vtk(mesh, double=True)
+    x0, x1, y0, y1, z0, z1 = (int(v) for v in ext6)
     sten = vtk.vtkPolyDataToImageStencil()
     sten.SetInputData(pd)
-    sten.SetOutputOrigin(float(origin[0]), float(origin[1]), float(origin[2]))
-    sten.SetOutputSpacing(voxel, voxel, voxel)
-    sten.SetOutputWholeExtent(0, int(dims[0]) - 1, 0, int(dims[1]) - 1, 0, int(dims[2]) - 1)
+    sten.SetOutputOrigin(float(global_origin[0]), float(global_origin[1]), float(global_origin[2]))
+    sten.SetOutputSpacing(float(voxel), float(voxel), float(voxel))
+    sten.SetOutputWholeExtent(x0, x1, y0, y1, z0, z1)
     sten.SetTolerance(1e-5)
     sten.Update()
 
     ones = vtk.vtkImageData()
-    ones.SetOrigin(float(origin[0]), float(origin[1]), float(origin[2]))
-    ones.SetSpacing(voxel, voxel, voxel)
-    ones.SetDimensions(int(dims[0]), int(dims[1]), int(dims[2]))
+    ones.SetOrigin(float(global_origin[0]), float(global_origin[1]), float(global_origin[2]))
+    ones.SetSpacing(float(voxel), float(voxel), float(voxel))
+    ones.SetExtent(x0, x1, y0, y1, z0, z1)
     ones.AllocateScalars(vtk.VTK_UNSIGNED_CHAR, 1)
     ones.GetPointData().GetScalars().Fill(1)
 
@@ -70,8 +78,14 @@ def _rasterize_occ(mesh: trimesh.Trimesh, origin: np.ndarray, dims: np.ndarray, 
     i2s.SetBackgroundValue(0)
     i2s.Update()
     return vn.vtk_to_numpy(i2s.GetOutput().GetPointData().GetScalars()).reshape(
-        int(dims[2]), int(dims[1]), int(dims[0])
+        z1 - z0 + 1, y1 - y0 + 1, x1 - x0 + 1
     ).astype(bool)
+
+
+def _rasterize_occ(mesh: trimesh.Trimesh, origin: np.ndarray, dims: np.ndarray, voxel: float) -> np.ndarray:
+    """Fast C++ scanline voxelization of a closed mesh -> bool array shaped (Z, Y, X). `mesh` may be a trimesh or an
+    already converted vtkPolyData."""
+    return _rasterize_occ_extent(mesh, origin, (0, int(dims[0]) - 1, 0, int(dims[1]) - 1, 0, int(dims[2]) - 1), voxel)
 
 
 def _vtk_edt(binary_mask: np.ndarray, voxel: float) -> np.ndarray:
@@ -101,23 +115,30 @@ def _choose_voxel(lo: np.ndarray, hi: np.ndarray, requested: float, max_voxels: 
     return round(v, 4)
 
 
-def _clamp_bores(sdf: np.ndarray, bores: list[dict], lo: np.ndarray, dims: np.ndarray, voxel: float) -> int:
-    xs = lo[0] + np.arange(dims[0], dtype=np.float32) * voxel
-    ys = lo[1] + np.arange(dims[1], dtype=np.float32) * voxel
-    zs = lo[2] + np.arange(dims[2], dtype=np.float32) * voxel
+def _clamp_bores(sdf: np.ndarray, bores: list[dict], lo: np.ndarray, dims: np.ndarray, voxel: float,
+                 idx_origin: np.ndarray | None = None) -> int:
+    """Clamp SDF inside open azur bores using canonical float64 global lattice coordinates so overlapping tiles agree bit-for-bit."""
+    vx = float(voxel)
+    ox, oy, oz = (0, 0, 0) if idx_origin is None else (int(idx_origin[0]), int(idx_origin[1]), int(idx_origin[2]))
+    xs = float(lo[0]) + (ox + np.arange(int(dims[0]), dtype=np.float64)) * vx
+    ys = float(lo[1]) + (oy + np.arange(int(dims[1]), dtype=np.float64)) * vx
+    zs = float(lo[2]) + (oz + np.arange(int(dims[2]), dtype=np.float64)) * vx
     clamped = 0
     for b in bores:
-        n = b["normal"].astype(np.float32)
-        c = (b["center"] + b["normal"] * b["girdle_h"]).astype(np.float32)
+        n = np.asarray(b["normal"], dtype=np.float64)
+        c = np.asarray(b["center"], dtype=np.float64) + n * float(b["girdle_h"])
         r_keep = float(b["r_bore"] - 0.01)
         pad_b = r_keep + 0.25
-        p0 = c + n * b["h_bot"]
-        p1 = c + n * b["h_top"]
+        p0 = c + n * float(b["h_bot"])
+        p1 = c + n * float(b["h_top"])
         blo = np.minimum(p0, p1) - pad_b
         bhi = np.maximum(p0, p1) + pad_b
-        ix0, ix1 = max(0, int((blo[0] - lo[0]) / voxel)), min(dims[0], int((bhi[0] - lo[0]) / voxel) + 1)
-        iy0, iy1 = max(0, int((blo[1] - lo[1]) / voxel)), min(dims[1], int((bhi[1] - lo[1]) / voxel) + 1)
-        iz0, iz1 = max(0, int((blo[2] - lo[2]) / voxel)), min(dims[2], int((bhi[2] - lo[2]) / voxel) + 1)
+        ix0 = max(0, int(np.floor((blo[0] - lo[0]) / vx)) - ox)
+        ix1 = min(int(dims[0]), int(np.ceil((bhi[0] - lo[0]) / vx)) + 1 - ox)
+        iy0 = max(0, int(np.floor((blo[1] - lo[1]) / vx)) - oy)
+        iy1 = min(int(dims[1]), int(np.ceil((bhi[1] - lo[1]) / vx)) + 1 - oy)
+        iz0 = max(0, int(np.floor((blo[2] - lo[2]) / vx)) - oz)
+        iz1 = min(int(dims[2]), int(np.ceil((bhi[2] - lo[2]) / vx)) + 1 - oz)
         if ix0 >= ix1 or iy0 >= iy1 or iz0 >= iz1:
             continue
         Z, Y, X = np.meshgrid(zs[iz0:iz1], ys[iy0:iy1], xs[ix0:ix1], indexing="ij")
@@ -126,32 +147,39 @@ def _clamp_bores(sdf: np.ndarray, bores: list[dict], lo: np.ndarray, dims: np.nd
         px, py, pz = dx - along * n[0], dy - along * n[1], dz - along * n[2]
         rad = np.sqrt(px * px + py * py + pz * pz)
         # Leave 0.05 mm inside both ends so rims stay softly rounded while the bore interior stays dead-round
-        in_h = (along >= b["h_bot"] + 0.05) & (along <= b["h_top"] - 0.05)
+        in_h = (along >= float(b["h_bot"]) + 0.05) & (along <= float(b["h_top"]) - 0.05)
         sub = sdf[iz0:iz1, iy0:iy1, ix0:ix1]
-        sub[in_h] = np.maximum(sub[in_h], r_keep - rad[in_h])
+        sub[in_h] = np.maximum(sub[in_h], (r_keep - rad[in_h]).astype(np.float32))
         clamped += 1
     return clamped
 
 
 def _clamp_gems(sdf: np.ndarray, sdf_before: np.ndarray, gem_meshes: list[trimesh.Trimesh], lo: np.ndarray,
-                dims: np.ndarray, voxel: float) -> int:
+                dims: np.ndarray, voxel: float, idx_origin: np.ndarray | None = None,
+                gem_pds: list | None = None) -> int:
     """Keep rounded metal from swelling further into faceted stones than the original seat cutout,
-    without carving jagged voxel bites out of existing contact seats."""
+    without carving jagged voxel bites out of existing contact seats. Uses canonical global lattice
+    extents so overlapping tiles produce identical gem masks."""
+    vx = float(voxel)
+    ox, oy, oz = (0, 0, 0) if idx_origin is None else (int(idx_origin[0]), int(idx_origin[1]), int(idx_origin[2]))
     kept = 0
-    for gm in gem_meshes:
+    for gi, gm in enumerate(gem_meshes):
         if gm is None or not len(gm.faces):
             continue
         try:
             glo, ghi = gm.bounds
             pad = 0.15
-            ix0, ix1 = max(0, int((glo[0] - pad - lo[0]) / voxel)), min(dims[0], int((ghi[0] + pad - lo[0]) / voxel) + 1)
-            iy0, iy1 = max(0, int((glo[1] - pad - lo[1]) / voxel)), min(dims[1], int((ghi[1] + pad - lo[1]) / voxel) + 1)
-            iz0, iz1 = max(0, int((glo[2] - pad - lo[2]) / voxel)), min(dims[2], int((ghi[2] + pad - lo[2]) / voxel) + 1)
-            if ix1 - ix0 < 3 or iy1 - iy0 < 3 or iz1 - iz0 < 3:
+            ix0 = max(0, int(np.floor((glo[0] - pad - lo[0]) / vx)) - ox)
+            ix1 = min(int(dims[0]), int(np.ceil((ghi[0] + pad - lo[0]) / vx)) + 1 - ox)
+            iy0 = max(0, int(np.floor((glo[1] - pad - lo[1]) / vx)) - oy)
+            iy1 = min(int(dims[1]), int(np.ceil((ghi[1] + pad - lo[1]) / vx)) + 1 - oy)
+            iz0 = max(0, int(np.floor((glo[2] - pad - lo[2]) / vx)) - oz)
+            iz1 = min(int(dims[2]), int(np.ceil((ghi[2] + pad - lo[2]) / vx)) + 1 - oz)
+            if ix1 - ix0 < 1 or iy1 - iy0 < 1 or iz1 - iz0 < 1:
                 continue
-            sub_orig = np.array([lo[0] + ix0 * voxel, lo[1] + iy0 * voxel, lo[2] + iz0 * voxel], float)
-            sub_dims = np.array([ix1 - ix0, iy1 - iy0, iz1 - iz0], int)
-            g_occ = _rasterize_occ(gm, sub_orig, sub_dims, voxel)
+            ext6 = (ox + ix0, ox + ix1 - 1, oy + iy0, oy + iy1 - 1, oz + iz0, oz + iz1 - 1)
+            src = gem_pds[gi] if (gem_pds is not None and gem_pds[gi] is not None) else gm
+            g_occ = _rasterize_occ_extent(src, lo, ext6, vx)
             if not g_occ.any():
                 continue
             g_sub = sdf[iz0:iz1, iy0:iy1, ix0:ix1]
@@ -233,24 +261,35 @@ def _strip_thin_bridges(occ: np.ndarray, voxel: float, min_thickness_mm: float =
     return occ & (d_core <= r + 0.01)
 
 
-_TILE: dict = {}          # per worker process: the shared, read-only inputs of the tile jobs
+_TILE: dict = {}          # per worker process ONLY: read-only inputs for ProcessPoolExecutor
+_SERIAL_VTK_LOCK = threading.Lock()   # VTK C++ filters are not safe to run concurrently across threads in one process
+
+
+def _make_tile_ctx(raw: trimesh.Trimesh, gem_meshes: list, bores: list, prm: dict) -> dict:
+    gems = gem_meshes or []
+    gem_pds = [_trimesh_to_vtk(g, double=True) if (g is not None and len(g.faces)) else None for g in gems]
+    return {**prm, "raw_pd": _trimesh_to_vtk(raw, double=True), "gems": gems, "gem_pds": gem_pds, "bores": bores or []}
 
 
 def _tile_init(raw: trimesh.Trimesh, gem_meshes: list, bores: list, prm: dict) -> None:
     _TILE.clear()
-    _TILE.update(prm, raw_pd=_trimesh_to_vtk(raw), gems=gem_meshes or [], bores=bores or [])
+    _TILE.update(_make_tile_ctx(raw, gem_meshes, bores, prm))
 
 
-def _tile_compute(ab) -> tuple | None:
-    """One tile: field with padding -> smooth -> clamps -> flying-edges on the core samples.
+def _tile_compute(ab, ctx: dict | None = None) -> tuple | None:
+    """One tile: canonical-grid occupancy with padding -> smooth -> canonical clamps -> flying-edges on core samples.
+    Pass `ctx` directly for serial calls (thread-safe across concurrent FastAPI requests); worker processes pass None
+    and read their own process-local `_TILE`.
     Returns (vertices, faces, bore ids clamped, gem ids clamped) or None when the tile holds no surface."""
-    a, b = (np.asarray(x) for x in ab)
-    c = _TILE
-    vx, P, lo = c["vx"], c["P"], c["lo"]
+    a, b = (np.asarray(x, dtype=int) for x in ab)
+    c = _TILE if ctx is None else ctx
+    vx, P, lo = float(c["vx"]), int(c["P"]), c["lo"]
     c_lo = lo + a * vx
-    t_lo = lo + (a - P) * vx
-    t_dims = (b - a) + 2 * P + 1
-    occ = _rasterize_occ(c["raw_pd"], t_lo, t_dims, vx)
+    idx_orig = a - P
+    idx_end = b + P
+    t_dims = (idx_end - idx_orig) + 1
+    ext6 = (int(idx_orig[0]), int(idx_end[0]), int(idx_orig[1]), int(idx_end[1]), int(idx_orig[2]), int(idx_end[2]))
+    occ = _rasterize_occ_extent(c["raw_pd"], lo, ext6, vx)
     if not occ.any() or occ.all():
         return None
     d_out, d_in = _vtk_edt(~occ, vx), _vtk_edt(occ, vx)
@@ -258,8 +297,8 @@ def _tile_compute(ab) -> tuple | None:
     sdf_raw = np.clip(d_out - d_in, -c["clip"], c["clip"]).astype(np.float32)
     del d_out, d_in
     sdf = _groove_preserving_smooth(sdf_raw, vx, c["sigma"], c["groove"])
-    bore_hit = [i for i, bo in enumerate(c["bores"]) if _clamp_bores(sdf, [bo], t_lo, t_dims, vx)]
-    gem_hit = [i for i, gm in enumerate(c["gems"]) if _clamp_gems(sdf, sdf_raw, [gm], t_lo, t_dims, vx)]
+    bore_hit = [i for i, bo in enumerate(c["bores"]) if _clamp_bores(sdf, [bo], lo, t_dims, vx, idx_origin=idx_orig)]
+    gem_hit = [i for i, gm in enumerate(c["gems"]) if _clamp_gems(sdf, sdf_raw, [gm], lo, t_dims, vx, idx_origin=idx_orig, gem_pds=[c["gem_pds"][i]])]
     del sdf_raw
     nx, ny, nz = (b - a) + 1
     core = np.ascontiguousarray(sdf[P:P + nz, P:P + ny, P:P + nx])
@@ -338,26 +377,88 @@ def _tiled_isosurface(raw: trimesh.Trimesh, lo: np.ndarray, hi: np.ndarray, vx: 
         with ProcessPoolExecutor(w, initializer=_tile_init, initargs=(raw, gems, bores, prm)) as ex:
             results = list(ex.map(_tile_compute, jobs, chunksize=1))
     else:
-        _tile_init(raw, gems, bores, prm)
-        results = [_tile_compute(j) for j in jobs]
-        _TILE.clear()
+        with _SERIAL_VTK_LOCK:
+            ctx = _make_tile_ctx(raw, gems, bores, prm)
+            results = [_tile_compute(j, ctx=ctx) for j in jobs]
     pieces = [r for r in results if r is not None]
     if not pieces:
         raise ValueError("tiled smoothing produced no surface")
     off = np.cumsum([0] + [len(p[0]) for p in pieces[:-1]])
     V = np.vstack([p[0] for p in pieces])
     F = np.vstack([p[1] + o for p, o in zip(pieces, off)])
-    cl = vtk.vtkCleanPolyData()                                          # weld the identical seam vertices
-    cl.SetInputData(_trimesh_to_vtk(trimesh.Trimesh(V, F, process=False)))
-    cl.SetToleranceIsAbsolute(True)
-    cl.SetAbsoluteTolerance(1e-5)
-    cl.ConvertLinesToPointsOff()
-    cl.ConvertPolysToLinesOff()
-    cl.ConvertStripsToPolysOff()
-    cl.Update()
-    return cl.GetOutput(), {"tiles": len(pieces), "tiles_skipped": skipped + len(results) - len(pieces), "workers": w,
+    with _SERIAL_VTK_LOCK:
+        cl = vtk.vtkCleanPolyData()                                          # weld the identical seam vertices
+        cl.SetInputData(_trimesh_to_vtk(trimesh.Trimesh(V, F, process=False), double=True))
+        cl.SetToleranceIsAbsolute(True)
+        cl.SetAbsoluteTolerance(1e-5)
+        cl.ConvertLinesToPointsOff()
+        cl.ConvertPolysToLinesOff()
+        cl.ConvertStripsToPolysOff()
+        cl.Update()
+        out_pd = cl.GetOutput()
+    return out_pd, {"tiles": len(pieces), "tiles_skipped": skipped + len(results) - len(pieces), "workers": w,
                             "bores_clamped": len({i for p in pieces for i in p[2]}),
                             "gems_clamped": len({i for p in pieces for i in p[3]})}
+
+
+def _edge_topology(m: trimesh.Trimesh) -> tuple[int, int]:
+    """(open_edges, nonmanifold_edges) of `m`."""
+    if not len(m.faces):
+        return 0, 0
+    _, cnt = np.unique(m.edges_sorted, axis=0, return_counts=True)
+    return int((cnt == 1).sum()), int((cnt > 2).sum())
+
+
+def _signed_volume(m: trimesh.Trimesh) -> float:
+    if not len(m.faces):
+        return 0.0
+    t = np.asarray(m.vertices, np.float64)[np.asarray(m.faces, np.int64)]
+    return float(np.einsum("ij,ij->i", t[:, 0], np.cross(t[:, 1], t[:, 2])).sum() / 6.0)
+
+
+def _ensure_outward(m: trimesh.Trimesh) -> trimesh.Trimesh:
+    """Guarantee consistent, outward-pointing winding for both closed and open meshes."""
+    if not len(m.faces):
+        return m
+    if not m.is_winding_consistent:
+        trimesh.repair.fix_normals(m)
+    if _signed_volume(m) < 0:
+        m.invert()
+    return m
+
+
+def _unfold_triangles(m: trimesh.Trimesh, max_deg: float = 110.0, rounds: int = 15) -> tuple[trimesh.Trimesh, int]:
+    """Relax vertices around folded/inverted cap triangles (dihedral > max_deg, commonly left behind by
+    vtkQuadricDecimation) toward their 1-ring centroid. Preserves volume to ~1e-5 mm3 while removing
+    120-177 deg folds that poison QuadriFlow's cross-field solver."""
+    if not len(m.faces):
+        return m, 0
+    thr = np.radians(max_deg)
+    V = np.asarray(m.vertices, np.float64).copy()
+    F = np.asarray(m.faces, np.int64)
+    src_e = np.concatenate([F[:, 0], F[:, 1], F[:, 2]])
+    dst_e = np.concatenate([F[:, 1], F[:, 2], F[:, 0]])
+    did = 0
+    for _ in range(rounds):
+        tmp = trimesh.Trimesh(V, F, process=False)
+        bad = tmp.face_adjacency_angles > thr
+        if not bad.any():
+            break
+        bf = np.unique(tmp.face_adjacency[bad].ravel())
+        bv = np.unique(F[bf].ravel())
+        bset = np.zeros(len(V), bool)
+        bset[bv] = True
+        mask = bset[src_e]
+        s, t = src_e[mask], dst_e[mask]
+        deg = np.bincount(s, minlength=len(V))
+        acc = np.zeros_like(V)
+        np.add.at(acc, s, V[t])
+        ok = bset & (deg > 0)
+        V[ok] = V[ok] + 0.5 * (acc[ok] / deg[ok, None] - V[ok])
+        did += 1
+    if did == 0:
+        return m, 0
+    return trimesh.Trimesh(V, F, process=False), did
 
 
 def _repair_watertight(m: trimesh.Trimesh, rounds: int = 4) -> tuple[trimesh.Trimesh, bool]:
@@ -459,23 +560,25 @@ def unify_and_smooth(
             ret_cuts.append(ring.transform(np.hstack([R, base.reshape(3, 1)])))
             ret_trimmed += 1
     bores_cut = len(cuts)
+    unprotected_prongs = 0
     if ret_cuts:
         ret_tool = m3d.Manifold.batch_boolean(ret_cuts, m3d.OpType.Add)
         keep = []
-        for pm in protect_meshes or []:
+        for pi, pm in enumerate(protect_meshes or []):
             try:
                 if pm is not None and len(pm.faces):
                     keep.append(ext._solid(pm))
-            except Exception:
-                pass                                   # an open prong mesh simply stays unprotected
+            except Exception as e:
+                unprotected_prongs += 1
+                log.warning("[surface_polish] prong #%d could not be protected from retainer trim: %s", pi, e)
         if keep:
             ret_tool = ret_tool - (m3d.Manifold.batch_boolean(keep, m3d.OpType.Add) if len(keep) > 1 else keep[0])
         cuts.append(ret_tool)
     if cuts:
         fused = fused - m3d.Manifold.batch_boolean(cuts, m3d.OpType.Add)
         raw = ext._drop_voids(trimmer._from_manifold(fused))
-    log.info("[surface_polish] 2/5 overshoot cleanup in %.2fs | bores=%d cut=%d retainers_trimmed=%d",
-             time.time() - t1, len(bores), bores_cut, ret_trimmed)
+    log.info("[surface_polish] 2/5 overshoot cleanup in %.2fs | bores=%d cut=%d retainers_trimmed=%d unprotected_prongs=%d",
+             time.time() - t1, len(bores), bores_cut, ret_trimmed, unprotected_prongs)
 
     # Stage 3: High-res exact narrow-band SDF + Gaussian curvature smoothing
     t2 = time.time()
@@ -548,16 +651,20 @@ def unify_and_smooth(
     out_m.merge_vertices(digits_vertex=5)
     out_m.update_faces(out_m.nondegenerate_faces())
     out_m.remove_unreferenced_vertices()
-    if not out_m.is_winding_consistent:
-        trimesh.repair.fix_normals(out_m)
-    elif out_m.is_watertight and out_m.volume < 0:
-        out_m.invert()
+    _ensure_outward(out_m)
     out_m = ext._drop_voids(out_m)
     repaired = False
     if not out_m.is_watertight:
         before = len(out_m.faces)
         out_m, repaired = _repair_watertight(out_m)
+        _ensure_outward(out_m)
         log.info("[surface_polish] mesh was not watertight; repair %s (faces %d -> %d)", "succeeded" if repaired else "FAILED", before, len(out_m.faces))
+    out_m, unfolded = _unfold_triangles(out_m)
+    if unfolded:
+        _ensure_outward(out_m)
+        log.info("[surface_polish] unfolded decimated cap triangles in %d round(s)", unfolded)
+    open_e, nm_e = _edge_topology(out_m)
+    out_vol = _signed_volume(out_m)
     # Re-append any unrepairable non-solid metal parts untouched so nothing is ever silently lost
     if loose:
         out_m = trimesh.util.concatenate([out_m] + [
@@ -570,12 +677,16 @@ def unify_and_smooth(
         "bores_detected": len(bores),
         "bores_cleaned": bores_cut,
         "retainers_trimmed": ret_trimmed,
+        "unprotected_prongs": unprotected_prongs,
         "gems_protected": gems_clamped,
         "voxel_mm": vx,
         "sigma_mm": sigma_mm,
         "exact_band_voxels": exact_vox,
         "tiled": bool(tile_mm),
         "repaired": bool(repaired),
+        "open_edges": int(open_e),
+        "nonmanifold_edges": int(nm_e),
+        "signed_volume_mm3": round(float(out_vol), 4),
         "faces": int(len(out_m.faces)),
         "watertight": bool(out_m.is_watertight),
         "elapsed_s": round(elapsed, 2),

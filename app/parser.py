@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 import hashlib
 import os
 import re
+import threading
 import time
 import numpy as np
 import rhino3dm
@@ -19,13 +20,19 @@ NOT_GEM_KW = ("metal", "shank", "band", "ring", "bezel", "prong", "claw", "gold"
 NOT_PRONG_KW = ("bezel", "shank", "band", "gem", "diamond", "stone")
 
 _MM_PER_UNIT = {
-    "Millimeters": 1.0, "Centimeters": 10.0, "Meters": 1000.0, "Inches": 25.4,
-    "Feet": 304.8, "Microns": 0.001,
+    "Millimeters": 1.0, "Centimeters": 10.0, "Decimeters": 100.0, "Meters": 1000.0,
+    "Inches": 25.4, "Feet": 304.8, "Yards": 914.4, "Microns": 0.001, "Mils": 0.0254,
 }
 
 
 def mm_per_unit(model: rhino3dm.File3dm) -> float:
-    return _MM_PER_UNIT.get(model.Settings.ModelUnitSystem.name, 1.0)
+    name = model.Settings.ModelUnitSystem.name
+    if name in _MM_PER_UNIT:
+        return _MM_PER_UNIT[name]
+    if name == "None":
+        log.warning("[parser] file has no unit system set; assuming Millimeters")
+        return 1.0
+    raise ValueError(f"Unsupported .3dm unit system: {name!r}. Convert the file to Millimeters, Centimeters, Meters, Inches, or Feet.")
 
 
 _CACHE: dict = {}            # file sha1 -> {object id str: (mesh|None, native)}; avoids re-tessellating
@@ -60,6 +67,28 @@ def _rh_mesh_to_trimesh(m, scale) -> trimesh.Trimesh | None:
     return trimesh.Trimesh(v, np.array(tris), process=False)
 
 
+def _extract_cached_brep_mesh(geom, scale) -> tuple[trimesh.Trimesh | None, int, int]:
+    """Return (concatenated mesh or None, faces_with_mesh, total_faces). Only accepts complete face coverage."""
+    n_faces = len(geom.Faces)
+    parts = []
+    for i in range(n_faces):
+        for mt in (rhino3dm.MeshType.Render, rhino3dm.MeshType.Any):
+            try:
+                fm = geom.Faces[i].GetMesh(mt)
+            except Exception:
+                fm = None
+            if fm is not None and len(fm.Vertices):
+                t = _rh_mesh_to_trimesh(fm, scale)
+                if t is not None:
+                    parts.append(t)
+                break
+    if n_faces > 0 and len(parts) == n_faces:
+        m = trimesh.util.concatenate(parts)
+        m.merge_vertices(merge_tex=True, merge_norm=True)
+        return m, len(parts), n_faces
+    return None, len(parts), n_faces
+
+
 def geometry_to_mesh(geom, scale) -> tuple[trimesh.Trimesh | None, bool]:
     """Return (mesh in mm, native_mesh_flag). Uses cached render meshes for Breps/Extrusions."""
     if isinstance(geom, rhino3dm.Mesh):
@@ -67,31 +96,20 @@ def geometry_to_mesh(geom, scale) -> tuple[trimesh.Trimesh | None, bool]:
     if isinstance(geom, rhino3dm.Extrusion):
         geom = geom.ToBrep(True)
     if isinstance(geom, rhino3dm.Brep):
-        parts = []
-        for i in range(len(geom.Faces)):
-            for mt in (rhino3dm.MeshType.Render, rhino3dm.MeshType.Any):
-                try:
-                    fm = geom.Faces[i].GetMesh(mt)
-                except Exception:
-                    fm = None
-                if fm is not None and len(fm.Vertices):
-                    t = _rh_mesh_to_trimesh(fm, scale)
-                    if t is not None:
-                        parts.append(t)
-                    break
-        if parts:
-            m = trimesh.util.concatenate(parts)
-            m.merge_vertices(merge_tex=True, merge_norm=True)
+        m, got, n_faces = _extract_cached_brep_mesh(geom, scale)
+        if m is not None:
             return m, False
-        # No cached render meshes ("Save Small" file): tessellate the NURBS ourselves with OpenCascade.
+        if got:
+            log.warning("[parser] Brep has partial cached render meshes (%d/%d faces); retessellating full Brep", got, n_faces)
+        # No (or incomplete) cached render meshes ("Save Small" file): tessellate the whole NURBS Brep with OpenCascade.
         try:
             from . import tessellate
             t = tessellate.tessellate(geom, TESS_DEFLECTION_MM / scale)
             if t is not None:
                 t.vertices *= scale
                 return t, False
-        except Exception:
-            pass
+        except Exception as e:
+            log.warning("[parser] OpenCascade tessellation failed: %s", e)
     return None, False
 
 
@@ -258,7 +276,7 @@ def _disk_save(sha: str, cache: dict) -> None:
             else:
                 arrays["v_" + k] = np.asarray(m.vertices, np.float32)
                 arrays["f_" + k] = np.asarray(m.faces, np.uint32)
-        tmp = _disk_path(sha) + ".tmp.npz"
+        tmp = f"{_disk_path(sha)}.{os.getpid()}.{threading.get_ident()}.tmp.npz"
         np.savez(tmp, keys=np.array(keys), native=np.array(native), empty=np.array(empty, dtype=str), **arrays)
         os.replace(tmp, _disk_path(sha))
         # keep the folder small: newest 5 files

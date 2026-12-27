@@ -1187,13 +1187,6 @@ def export_step(model, scale: float, parts, planes: dict, roundness: float, out_
             near = {i for i, _ in want if i not in pr and any(not boxes[i].IsOut(boxes[j]) for j in pr if j in boxes)}
             want = [(i, s) for i, s in want if i in pr or i in near]
             seeds = [s for i, s in want if i in pr]
-        import os as _os
-        if _os.environ.get("NURBS_DUMP"):                      # debugging aid: save the parts that are about to be fused
-            from OCP.BRepTools import BRepTools as _BT
-            _os.makedirs(_os.environ["NURBS_DUMP"], exist_ok=True)
-            for i, s in want:
-                _BT.Write_s(s, _os.path.join(_os.environ["NURBS_DUMP"], f"{'prong' if blend and i in set(blend) else 'body'}_{i}.brep"))
-            raise SystemExit("dumped")
         if len(want) > 1:
             t_b = time.time()
             log.info("[nurbs] merging %d closed metal solids (blend=%s merge_all=%s fillet=%.3f)", len(want), bool(blend), bool(merge_all), fillet)

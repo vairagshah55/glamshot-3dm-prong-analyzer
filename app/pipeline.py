@@ -367,6 +367,8 @@ def process(input_path: str, output_path: str, prong_height_mm: float,
         except Exception as e:
             log.exception("[pipeline] unified smooth metal failed after %.2fs: %s", time.time() - t_stage, e)
             report["smooth_metal"] = {"error": str(e)}
+            report["smooth_metal_failed"] = True
+            report["degraded"] = True
     if joined is None and join_metal and metal:
         t_stage = time.time()
         log.info("[pipeline] 5/7 joining %d mesh metal part(s) (keep_prongs=%s)", len(metal), keep_prongs)
@@ -386,13 +388,28 @@ def process(input_path: str, output_path: str, prong_height_mm: float,
     xform = None
     if lay_flat and metal:
         t_stage = time.time()
-        now = [replacements.get(p.index, p.mesh) for p in metal]
+        # Use final geometry ONLY (do not double-count merged metal together with its original constituent parts)
+        if joined is not None:
+            merged_ids = set(joined[1])
+            now = [joined[0]] + [replacements.get(p.index, p.mesh) for p in metal if p.index not in merged_ids]
+        else:
+            now = [replacements.get(p.index, p.mesh) for p in metal]
         solid = [(float(m.volume), m.center_mass) for m in now if m.is_watertight and m.volume > 0]
         cm = sum(v * c for v, c in solid) / sum(v for v, _ in solid) if solid else None
         pts = [np.asarray(m.vertices) for m in now] + [np.asarray(g.mesh.vertices) for g in frame_parts]
         xform = ext.lay_flat_matrix(np.vstack(pts), cm)
         report["lay_flat"] = True
         log.info("[pipeline] lay_flat computed in %.2fs", time.time() - t_stage)
+    # Authoritative object-ID manifest for downstream Mesh -> NURBS metal identification
+    if joined is not None:
+        merged_ids = set(joined[1])
+        exported_metal_ids = [str(model.Objects[joined[2]].Attributes.Id)] + [
+            str(p.obj_id) for p in metal if p.index not in merged_ids
+        ]
+    else:
+        exported_metal_ids = [str(p.obj_id) for p in metal]
+    report["_metal_ids"] = exported_metal_ids
+    report["_lay_flat_xform"] = xform.tolist() if xform is not None else None
     run_nurbs = bool(nurbs_path or nurbs3dm_path)
     model_nurbs = rhino3dm.File3dm.Read(input_path) if run_nurbs else None   # export() below edits `model` in place
     t_stage = time.time()
