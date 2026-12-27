@@ -71,11 +71,176 @@ def _quadriflow_worker(args):
     return True
 
 
+def _needs_qf_proxy(m: trimesh.Trimesh) -> bool:
+    """Detect heavily decimated fine-voxel meshes (many <0.02 mm micro-edges or aspect>50 slivers)
+    that poison QuadriFlow's cross-field solver and trigger asymmetric hole/shoulder collapse."""
+    if len(m.faces) < 100000:
+        return False
+    e = np.linalg.norm(m.vertices[m.edges_unique[:, 1]] - m.vertices[m.edges_unique[:, 0]], axis=1)
+    if int((e < 0.02).sum()) > 1500:
+        return True
+    tris = m.triangles
+    areas = m.area_faces
+    ls = np.stack([
+        np.linalg.norm(tris[:, 1] - tris[:, 0], axis=1),
+        np.linalg.norm(tris[:, 2] - tris[:, 1], axis=1),
+        np.linalg.norm(tris[:, 0] - tris[:, 2], axis=1),
+    ], axis=1)
+    lmax = ls.max(1)
+    asp = (lmax * lmax) / np.maximum(2.0 * areas, 1e-12)
+    return int((asp > 50.0).sum()) >= 45
+
+
+def _build_qf_proxy(comp: trimesh.Trimesh, voxel: float = 0.040, gauss_mm: float = 0.040,
+                    max_faces: int = 360000) -> trimesh.Trimesh:
+    """Rebuild a clean, uniformly triangulated exact-SDF proxy strictly for QuadriFlow topology
+    extraction while keeping the untouched input mesh as the shrinkwrap & deviation target.
+    The gentle 0.040 mm Gaussian clears sub-quad-scale micro-creases that poison QuadriFlow's
+    cross-field solver (cutting raw inverted quads 3-4x and eliminating 0.7 mm hole collapses)."""
+    pad = max(0.25, gauss_mm * 4.0)
+    lo, hi = comp.bounds[0] - pad, comp.bounds[1] + pad
+    vx = sp._choose_voxel(lo, hi, voxel, max_voxels=65e6)
+    dims = np.ceil((hi - lo) / vx).astype(int) + 1
+    occ = sp._rasterize_occ(comp, lo, dims, vx)
+    d_out = sp._vtk_edt(~occ, vx)
+    d_in = sp._vtk_edt(occ, vx)
+    sdf = (d_out - d_in).astype(np.float32)
+    del d_out, d_in
+    sp._refine_narrow_band_exact_sdf(sdf, occ, comp, lo, vx, max(0.14, 2.5 * gauss_mm))
+    del occ
+    if gauss_mm > 0:
+        sdf = sp._groove_preserving_smooth(sdf, vx, gauss_mm, groove_sigma_mm=0.012)
+    img = vtk.vtkImageData()
+    img.SetOrigin(float(lo[0]), float(lo[1]), float(lo[2]))
+    img.SetSpacing(vx, vx, vx)
+    img.SetDimensions(int(dims[0]), int(dims[1]), int(dims[2]))
+    img.GetPointData().SetScalars(vn.numpy_to_vtk(sdf.ravel(order="C"), deep=True, array_type=vtk.VTK_FLOAT))
+    del sdf
+    fe = vtk.vtkFlyingEdges3D()
+    fe.SetInputData(img)
+    fe.SetValue(0, 0.0)
+    fe.ComputeNormalsOff()
+    fe.Update()
+    ws = vtk.vtkWindowedSincPolyDataFilter()
+    ws.SetInputData(fe.GetOutput())
+    ws.SetNumberOfIterations(30)
+    ws.SetPassBand(0.04)
+    ws.BoundarySmoothingOff()
+    ws.FeatureEdgeSmoothingOff()
+    ws.NonManifoldSmoothingOn()
+    ws.NormalizeCoordinatesOn()
+    ws.Update()
+    poly = ws.GetOutput()
+    n_cells = poly.GetNumberOfCells()
+    if n_cells > max_faces:
+        qd = vtk.vtkQuadricDecimation()
+        qd.SetInputData(poly)
+        qd.SetTargetReduction(1.0 - float(max_faces) / float(n_cells))
+        qd.VolumePreservationOn()
+        qd.Update()
+        poly = qd.GetOutput()
+    m = sp._vtk_to_trimesh(poly)
+    m.merge_vertices(digits_vertex=5)
+    m.update_faces(m.nondegenerate_faces())
+    m.remove_unreferenced_vertices()
+    sp._ensure_outward(m)
+    if not m.is_watertight:
+        m, _ = sp._repair_watertight(m)
+        sp._ensure_outward(m)
+    m, _ = sp._unfold_triangles(m)
+    sp._ensure_outward(m)
+    return m
+
+
+def _score_quad_mesh(qv: np.ndarray, qf: np.ndarray, ref_mesh: trimesh.Trimesh,
+                     target_quads: int) -> dict | None:
+    """Fast (<0.5s) topology & fidelity score for a raw QuadriFlow candidate (lower is better).
+    Returns None if non-finite, open, or non-manifold."""
+    if not len(qv) or not len(qf) or not np.all(np.isfinite(qv)):
+        return None
+    edges = np.sort(np.vstack([qf[:, [0, 1]], qf[:, [1, 2]], qf[:, [2, 3]], qf[:, [3, 0]]]), axis=1)
+    _, ec = np.unique(edges, axis=0, return_counts=True)
+    if (ec != 2).any():
+        return None
+    df = _quad_flatness(qv, qf)
+    df_neg = int((df < 0.0).sum())
+    df_bad = int((df < 0.35).sum())
+    tris = np.vstack([qf[:, [0, 1, 2]], qf[:, [0, 2, 3]]])
+    qm = trimesh.Trimesh(qv, tris, process=False)
+    loc = vtk.vtkStaticCellLocator()
+    loc.SetDataSet(sp._trimesh_to_vtk(qm))
+    loc.BuildLocator()
+    rv = np.asarray(ref_mesh.vertices, np.float64)
+    if len(rv) > 20000:
+        rv = rv[::max(1, len(rv) // 20000)]
+    cl = [0.0, 0.0, 0.0]
+    cid = vtk.reference(0)
+    sid = vtk.reference(0)
+    d2 = vtk.reference(0.0)
+    ds = np.empty(len(rv), np.float64)
+    for i, p in enumerate(rv):
+        loc.FindClosestPoint(p.tolist(), cl, cid, sid, d2)
+        ds[i] = np.sqrt(float(d2))
+    m_p99 = float(np.percentile(ds, 99))
+    m_max = float(ds.max())
+    q_short = max(0.0, (float(target_quads) - len(qf)) / max(float(target_quads), 1.0))
+    score = df_neg * 2.0 + df_bad * 0.5 + max(0.0, m_max - 0.15) * 300.0 + m_p99 * 500.0 + q_short * 400.0
+    ok = (df_neg <= 60) and (df_bad <= 160) and (len(qf) >= 0.90 * target_quads) and (m_max <= 0.25)
+    return {
+        "quads": int(len(qf)), "df_neg": df_neg, "df_bad": df_bad,
+        "m_p99": round(m_p99, 4), "m_max": round(m_max, 4),
+        "score": round(score, 1), "ok": bool(ok),
+    }
+
+
+def _run_qf_once(m: trimesh.Trimesh, target_quads: int, seed: int = 0, timeout: float = 360.0) -> tuple[np.ndarray, np.ndarray]:
+    """Run one isolated QuadriFlow worker process and validate finite outward quads."""
+    with tempfile.TemporaryDirectory() as tmp:
+        in_p = os.path.join(tmp, "in.npz")
+        out_p = os.path.join(tmp, "out.npz")
+        np.savez(in_p, v=np.asarray(m.vertices, np.float32), f=np.asarray(m.faces, np.int32))
+        p = mp.Process(target=_quadriflow_worker, args=((in_p, out_p, target_quads, False, int(seed)),))
+        p.start()
+        try:
+            p.join(timeout=timeout)
+            if p.is_alive():
+                p.terminate()
+                p.join(timeout=5)
+                if p.is_alive():
+                    p.kill()
+                    p.join(timeout=5)
+                raise TimeoutError(f"QuadriFlow timed out after {timeout:.0f}s")
+            if p.exitcode != 0 or not os.path.exists(out_p):
+                raise RuntimeError(f"QuadriFlow worker failed (exit={p.exitcode})")
+        finally:
+            if p.is_alive():
+                p.kill()
+                p.join(timeout=5)
+            try:
+                p.close()
+            except ValueError:
+                pass
+        with np.load(out_p) as out:
+            qv = out["v"].astype(np.float64)
+            qf = out["f"].astype(np.int64)
+    if not len(qv) or not len(qf) or not np.all(np.isfinite(qv)):
+        raise RuntimeError("QuadriFlow returned empty or non-finite vertices")
+    # Ensure outward quad winding matches the solid positive volume convention
+    t1 = qv[qf[:, [0, 1, 2]]]
+    t2 = qv[qf[:, [0, 2, 3]]]
+    qvol = float((np.einsum("ij,ij->i", t1[:, 0], np.cross(t1[:, 1], t1[:, 2])).sum()
+                  + np.einsum("ij,ij->i", t2[:, 0], np.cross(t2[:, 1], t2[:, 2])).sum()) / 6.0)
+    if qvol < 0:
+        qf = qf[:, ::-1].copy()
+    return qv, qf
+
+
 def _quad_remesh(tri_mesh: trimesh.Trimesh, target_quads: int, max_input_tris: int = 360000,
                  timeout: float = 360.0) -> tuple[np.ndarray, np.ndarray]:
-    """Run QuadriFlow (uniform scale, full detail up to 360k tris) in an isolated worker -> (verts, quads).
-    Avoids vtkQuadricDecimation on meshes <= 360k tris: decimated flat/beveled regions can remain manifold
-    yet stall QuadriFlow past its timeout, whereas the undecimated mesh solves in seconds."""
+    """Run QuadriFlow (uniform scale) with quality-gated multi-candidate selection -> (verts, quads).
+    On dense meshes (>= 100k tris), runs a clean 0.040 mm exact-SDF + gentle Gaussian proxy first (clearing
+    sub-quad-scale micro-creases and decimation slivers that trigger asymmetric folds/holes), validates
+    topology & raw fidelity, and retries fallback seed/source only when the quality gate is not met."""
     src_m = tri_mesh.copy()
     sp._ensure_outward(src_m)
     src_m, unfolded = sp._unfold_triangles(src_m)
@@ -107,42 +272,55 @@ def _quad_remesh(tri_mesh: trimesh.Trimesh, target_quads: int, max_input_tris: i
             m = src_m
     sp._ensure_outward(m)
 
-    with tempfile.TemporaryDirectory() as tmp:
-        in_p = os.path.join(tmp, "in.npz")
-        out_p = os.path.join(tmp, "out.npz")
-        np.savez(in_p, v=np.asarray(m.vertices, np.float32), f=np.asarray(m.faces, np.int32))
-        p = mp.Process(target=_quadriflow_worker, args=((in_p, out_p, target_quads, False, 0),))
-        p.start()
-        try:
-            p.join(timeout=timeout)
-            if p.is_alive():
-                p.terminate()
-                p.join(timeout=5)
-                if p.is_alive():
-                    p.kill()
-                    p.join(timeout=5)
-                raise TimeoutError(f"QuadriFlow timed out after {timeout:.0f}s")
-            if p.exitcode != 0 or not os.path.exists(out_p):
-                raise RuntimeError(f"QuadriFlow worker failed (exit={p.exitcode})")
-        finally:
-            if p.is_alive():
-                p.kill()
-                p.join(timeout=5)
+    # Small meshes / synthetic unit tests: single fast pass
+    if len(src_m.faces) < 100000 and not _needs_qf_proxy(src_m):
+        return _run_qf_once(m, target_quads, seed=0, timeout=timeout)
+
+    # Dense meshes: build clean exact-SDF proxy first, score every candidate, early-exit when healthy
+    px_specs = [(0.040, "proxy40_s0"), (0.045, "proxy45_s0")]
+    candidates: list[tuple[str, trimesh.Trimesh | None, float | None, int]] = []
+    for vx_p, tag in px_specs:
+        candidates.append((tag, None, vx_p, 0))
+    candidates.append(("raw_s0", m, None, 0))
+
+    best = None
+    best_sc = None
+    last_err = None
+    for tag, cm, vx_p, seed in candidates:
+        if cm is None:
             try:
-                p.close()
-            except ValueError:
-                pass
-        with np.load(out_p) as out:
-            qv = out["v"].astype(np.float64)
-            qf = out["f"].astype(np.int64)
-    # Ensure outward quad winding matches the solid positive volume convention
-    t1 = qv[qf[:, [0, 1, 2]]]
-    t2 = qv[qf[:, [0, 2, 3]]]
-    qvol = float((np.einsum("ij,ij->i", t1[:, 0], np.cross(t1[:, 1], t1[:, 2])).sum()
-                  + np.einsum("ij,ij->i", t2[:, 0], np.cross(t2[:, 1], t2[:, 2])).sum()) / 6.0)
-    if qvol < 0:
-        qf = qf[:, ::-1].copy()
-    return qv, qf
+                log.info("[mesh-to-nurbs] building %.3fmm exact-SDF QuadriFlow proxy (target_quads=%d)", vx_p, target_quads)
+                cand_px = _build_qf_proxy(src_m, voxel=vx_p, gauss_mm=0.040, max_faces=max_input_tris)
+                po, pn = sp._edge_topology(cand_px)
+                if cand_px.is_watertight and po == 0 and pn == 0 and len(cand_px.faces) >= 4:
+                    cm = cand_px
+                else:
+                    log.warning("[mesh-to-nurbs] QuadriFlow proxy %s not watertight (open=%d nm=%d); skipping", tag, po, pn)
+                    continue
+            except Exception as e:
+                log.warning("[mesh-to-nurbs] QuadriFlow proxy %s build failed (%s); skipping", tag, e)
+                continue
+        try:
+            qv, qf = _run_qf_once(cm, target_quads, seed=seed, timeout=timeout)
+        except Exception as e:
+            last_err = e
+            log.warning("[mesh-to-nurbs] QuadriFlow candidate %s failed: %s", tag, e)
+            continue
+        sc = _score_quad_mesh(qv, qf, src_m, target_quads)
+        if sc is None:
+            log.warning("[mesh-to-nurbs] QuadriFlow candidate %s invalid/non-manifold; trying next", tag)
+            continue
+        log.info("[mesh-to-nurbs] QuadriFlow candidate %s: %s", tag, sc)
+        if best_sc is None or sc["score"] < best_sc["score"]:
+            best, best_sc = (qv, qf), sc
+        if sc["ok"]:
+            return qv, qf
+    if best is not None:
+        log.warning("[mesh-to-nurbs] no QuadriFlow candidate met full gate; using best %s", best_sc)
+        return best
+    if last_err is not None:
+        raise last_err
+    raise RuntimeError("All QuadriFlow candidates failed validation")
 
 
 # ------------------------------------------------------------------ Exact Catmull-Clark topology & eigen-stencils
@@ -277,8 +455,13 @@ def _shrinkwrap_limit(V: np.ndarray, qf: np.ndarray, v_rings, v_opp, val: np.nda
     e_loc = np.maximum(np.bincount(src_e, weights=el_e, minlength=nv) / deg[:, 0], 0.04)
 
     Vc = V.copy()
-    # Phase 1: Pure local untangling around severely twisted quads (df < 0.25 preserves legitimate ridges)
-    for _ in range(25):
+    # Phase 1: Constrained local untangling around severely twisted quads (df < 0.25 preserves legitimate ridges;
+    # re-projects every 2nd round so untangled vertices never drift far off the target surface)
+    closest = [0.0, 0.0, 0.0]
+    cid = vtk.reference(0)
+    sid = vtk.reference(0)
+    d2 = vtk.reference(0.0)
+    for it_p in range(25):
         df = _quad_flatness(Vc, qf)
         bad_f = df < 0.25
         if not bad_f.any():
@@ -294,7 +477,19 @@ def _shrinkwrap_limit(V: np.ndarray, qf: np.ndarray, v_rings, v_opp, val: np.nda
         avg = np.zeros_like(Vc)
         np.add.at(avg, src_e, Vc[dst_e])
         avg /= deg
-        Vc[bad_v] = Vc[bad_v] + 0.65 * (avg[bad_v] - Vc[bad_v])
+        Vc[bad_v] = Vc[bad_v] + 0.55 * (avg[bad_v] - Vc[bad_v])
+        if it_p % 2 == 1:
+            vn_arr = _quad_vnormals(Vc, qf)
+            for v in np.where(bad_v)[0]:
+                loc.FindClosestPoint(Vc[v].tolist(), closest, cid, sid, d2)
+                ci = int(cid)
+                if ci < 0 or float(d2) > 0.35 * 0.35:
+                    continue
+                cn = ref_cn[ci]
+                if float(vn_arr[v] @ cn) < 0.20:
+                    continue
+                dn = max(-0.04, min(0.04, float((np.array(closest) - Vc[v]) @ cn)))
+                Vc[v] = Vc[v] + 0.65 * dn * vn_arr[v]
 
     # Phase 2: Global tangential equalization (preserves ridges & volume while cleaning bore rims)
     for _ in range(3):
@@ -306,11 +501,7 @@ def _shrinkwrap_limit(V: np.ndarray, qf: np.ndarray, v_rings, v_opp, val: np.nda
         lap_t = lap - (lap * vn_arr).sum(1, keepdims=True) * vn_arr
         Vc = Vc + 0.35 * lap_t
 
-    # Phase 3: Flip-guarded normal-only inverse-limit projection with smoothstep cosine weight
-    closest = [0.0, 0.0, 0.0]
-    cid = vtk.reference(0)
-    sid = vtk.reference(0)
-    d2 = vtk.reference(0.0)
+    # Phase 3: Flip-guarded normal-only inverse-limit projection (purely tangential fairing — zero lap_n shrinkage!)
     for it in range(iters):
         avg = np.zeros_like(Vc)
         np.add.at(avg, src_e, Vc[dst_e])
@@ -318,7 +509,7 @@ def _shrinkwrap_limit(V: np.ndarray, qf: np.ndarray, v_rings, v_opp, val: np.nda
         vn_arr = _quad_vnormals(Vc, qf)
         lap = avg - Vc
         lap_t = lap - (lap * vn_arr).sum(1, keepdims=True) * vn_arr
-        Vc = Vc + 0.25 * lap_t + 0.05 * (lap - lap_t)
+        Vc = Vc + 0.25 * lap_t
 
         vn_arr = _quad_vnormals(Vc, qf)
         V_lim = _limit_positions(Vc, v_rings, v_opp, val)
@@ -403,6 +594,22 @@ def _shrinkwrap_limit(V: np.ndarray, qf: np.ndarray, v_rings, v_opp, val: np.nda
 
     n_flip = int((_quad_flatness(Vc, qf) < 0.0).sum())
     return Vc, {"loc": loc, "closest": closest, "cid": cid, "sid": sid, "d2": d2, "flipped_quads": n_flip}
+
+
+def _count_inverted_patches(patches: np.ndarray, steps: int = 5) -> int:
+    """Count bicubic Bezier patches containing any inverted interior surface normal on a (steps x steps) grid."""
+    if not len(patches):
+        return 0
+    u = np.linspace(0.0, 1.0, steps)
+    Bu = np.column_stack([(1 - u) ** 3, 3 * u * (1 - u) ** 2, 3 * u ** 2 * (1 - u), u ** 3])
+    dBu = np.column_stack([-3 * (1 - u) ** 2, 3 * (1 - u) * (1 - 3 * u), 3 * u * (2 - 3 * u), 3 * u ** 2])
+    du = np.einsum("ai,fijk,bj->fabk", dBu, patches, Bu)
+    dv = np.einsum("ai,fijk,bj->fabk", Bu, patches, dBu)
+    nrm = np.cross(du, dv)
+    nrm_u = nrm / np.maximum(np.linalg.norm(nrm, axis=-1, keepdims=True), 1e-12)
+    fn_avg = nrm.mean(axis=(1, 2))
+    fn_avg /= np.maximum(np.linalg.norm(fn_avg, axis=-1, keepdims=True), 1e-12)
+    return int(((nrm_u * fn_avg[:, None, None, :]).sum(-1) < 0.0).any(axis=(1, 2)).sum())
 
 
 def _evaluate_patches(V: np.ndarray, qf: np.ndarray, he: dict, v_rings, v_opp, val: np.ndarray):
@@ -515,7 +722,16 @@ def _smooth_extraordinary_twists(patches: np.ndarray, qf: np.ndarray, he: dict, 
         if not acc:
             break
         for (fi, ti), dv in acc.items():
-            patches[fi][ti] += dv / cnt[(fi, ti)]
+            cand = patches[fi][ti] + dv / cnt[(fi, ti)]
+            old = patches[fi][ti].copy()
+            patches[fi][ti] = cand
+            # Reject twist move if it flips any local Jacobian corner normal against the patch's mean normal
+            du0 = patches[fi][1:, :, :] - patches[fi][:-1, :, :]
+            dv0 = patches[fi][:, 1:, :] - patches[fi][:, :-1, :]
+            n_loc = np.cross(du0[:, :-1, :], dv0[:-1, :, :])
+            n_ref = n_loc.mean(axis=(0, 1))
+            if np.linalg.norm(n_ref) > 1e-12 and np.any((n_loc @ n_ref) < 0.0):
+                patches[fi][ti] = old
 
 
 # ------------------------------------------------------------------ Exact C2 regular-strip packing (multi-span NURBS)
@@ -954,7 +1170,7 @@ def mesh_to_nurbs_breps(metal_mesh: trimesh.Trimesh, total_quads: int = 60000,
 
     breps = []
     previews = []
-    tot_quads = tot_faces = tot_flipped = 0
+    tot_quads = tot_faces = tot_flipped = tot_patch_inv = 0
     tot_m2n_over = tot_n2m_over = 0
     dev_p50, dev_p95, dev_p99, dev_max = [], [], [], []
     m2n_p50, m2n_p95, m2n_p99, m2n_max = [], [], [], []
@@ -971,6 +1187,10 @@ def mesh_to_nurbs_breps(metal_mesh: trimesh.Trimesh, total_quads: int = 60000,
         n_flip = int(loc_info.get("flipped_quads", 0))
         tot_flipped += n_flip
         V_lim, patches = _evaluate_patches(V_sw, qf, he, v_rings, v_opp, val)
+        n_pinv = _count_inverted_patches(patches)
+        tot_patch_inv += n_pinv
+        if n_pinv:
+            log.warning("[mesh-to-nurbs] comp %d/%d has %d patch(es) with inverted interior normal sample(s)", ci + 1, len(parts), n_pinv)
         pv_m = _eval_patches_mesh(patches, steps=3)
         eval_vol = sp._signed_volume(pv_m)
         eval_vols.append(eval_vol)
@@ -1012,6 +1232,8 @@ def mesh_to_nurbs_breps(metal_mesh: trimesh.Trimesh, total_quads: int = 60000,
         quality_warnings.append(f"M->N max={np.max(m2n_max):.4f}mm > 0.080mm ({tot_m2n_over} verts)")
     if fallback_unpacked:
         quality_warnings.append(f"packed Brep fell back to unpacked patches on {fallback_unpacked} component(s)")
+    if tot_patch_inv:
+        quality_warnings.append(f"{tot_patch_inv} patch(es) with inverted interior normals")
 
     stats = {
         "components": len(breps),
@@ -1023,6 +1245,7 @@ def mesh_to_nurbs_breps(metal_mesh: trimesh.Trimesh, total_quads: int = 60000,
         "packed": bool(pack_faces and tot_faces < tot_quads),
         "fallback_unpacked": int(fallback_unpacked),
         "flipped_quads": int(tot_flipped),
+        "inverted_patches": int(tot_patch_inv),
         "valid": bool(all_valid),
         "solid": bool(all_solid),
         "positive_volume": bool(positive_vol),
@@ -1219,6 +1442,7 @@ def convert_3dm(mesh_3dm_path: str, out_nurbs_3dm_path: str, total_quads: int = 
         "packed": any(s["packed"] for s in all_stats),
         "fallback_unpacked": sum(s["fallback_unpacked"] for s in all_stats),
         "flipped_quads": sum(s["flipped_quads"] for s in all_stats),
+        "inverted_patches": sum(s["inverted_patches"] for s in all_stats),
         "valid": all(s["valid"] for s in all_stats),
         "solid": all(s["solid"] for s in all_stats),
         "positive_volume": all(s["positive_volume"] for s in all_stats),

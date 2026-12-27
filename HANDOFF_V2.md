@@ -1,8 +1,8 @@
 # `glamshot-3dm-prong-analyzer` — Complete Engineering Handoff (`HANDOFF_V2.md`)
 
-> **Generated:** 2026-12-24 (`IST`, `+05:30`)
-> **Branch:** `version1.0` (tracking `origin/version1.0`) — previous committed checkpoint `57aab67`; `v2 (60k)` `Mesh → NURBS` + OCCT fixes committed & pushed right after this handoff.
-> **Python / Tests:** Python `3.13.7` in `.venv/`, **`61 passed, 55 warnings in 153.58s`**.
+> **Updated:** 2026-12-26 (`IST`, `+05:30`)
+> **Branch / HEAD:** `version1.0` at **`e1551d8`** (`origin/version1.0`, `origin/test-improve` — includes `2f68486` + 5 subsequent team commits `1fd83cd`..`e1551d8`).
+> **Python / Tests:** Python `3.13.7` in `.venv/`, **`65` tests** in `tests/` *(last full run verified by this session was `61 passed, 55 warnings in 153.58s` at `2f68486`; 4 tests were added in `tests/test_surgical_nurbs.py` by the team — re-run `pytest -v` to verify `e1551d8`)*.
 > **Companion docs:**
 > - `AGENTS.md` — concise auto-loaded workspace rules & original `Current/` vs `Expected/` defect list.
 > - `CONVERSATION_HANDOFF.md` — verbatim transcript from the **previous laptop** (up through commit `5a10188`).
@@ -18,7 +18,7 @@
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 
-# Run full automated test suite (currently 61 passed, 55 warnings, ~2m33s)
+# Run full automated test suite (65 tests at e1551d8; previously 61 passed at 2f68486)
 .\.venv\Scripts\python.exe -m pytest -v
 
 # Start local FastAPI server + Three.js viewer UI
@@ -115,17 +115,17 @@ These were explicitly confirmed by the user across sessions:
 ### `app/` Modules
 | File | Role |
 |---|---|
-| `app/main.py` | FastAPI server, job cache (`_JOBS`, last 10 jobs), `_M2N_STATE`, sync endpoints (`/api/preview`, `/api/process`, `/api/preview-nurbs/{job}`, `/api/compare/{job}`, `/api/download*`, `/process-3dm`), **new async `Mesh → NURBS` endpoints** (`/api/mesh-to-nurbs/{job}`, `/api/mesh-to-nurbs-status/{job}`, `/api/preview-mesh-nurbs/{job}`, `/api/download-mesh-nurbs/{job}`). |
-| `app/static/index.html` | Three.js `0.160.0` side-by-side viewer, Shape Check (Matte/Curvature/Zebra/Distance-to-ref, Cross-section, Close-up, Measure, Parts list), `#srcTog` **3 tabs (`Mesh (Smooth)`, `Mesh → NURBS`, `NURBS (OCCT)`)**, auto-launches `startMeshToNurbs(job)`, unchecked `nurbs` (OCCT) checkbox, opt-in `drop_thin_strands` checkbox, `blend` checked by default. |
-| `app/pipeline.py` | End-to-end orchestrator: loads `.3dm`, analyzes frames, trims/domes/extends/rounds beads, removes thin strands (opt-in), runs `surface_polish.unify_and_smooth()` when `blend`/`smooth_metal` is enabled, exports `out.3dm`, optionally runs legacy `nurbs.export_step()`. |
+| `app/main.py` | FastAPI server, job cache (`_JOBS`, last 10 jobs), `_M2N_STATE`, sync endpoints (`/api/preview`, `/api/process`, `/api/preview-nurbs/{job}`, `/api/compare/{job}`, `/api/download*`, `/process-3dm`), **`smooth_voxel_mm`** param (`0` or `0.015–0.08`, default **`0.02`**), and async `Mesh → NURBS` endpoints (`/api/mesh-to-nurbs/{job}`, `/api/mesh-to-nurbs-status/{job}`, `/api/preview-mesh-nurbs/{job}`, `/api/download-mesh-nurbs/{job}`). |
+| `app/static/index.html` | Three.js `0.160.0` side-by-side viewer, Shape Check (Matte/Curvature/Zebra/Distance-to-ref, Cross-section, Close-up, Measure, Parts list), `#srcTog` **3 tabs (`Mesh (Smooth)`, `Mesh → NURBS`, `NURBS (OCCT)`)**, auto-launches `startMeshToNurbs(job)`, shows **`trimmed.3dm (MESH only — not NURBS)`** & `.step` downloads immediately, shows `#dlMeshNurbs` right away as `"preparing…"` with live timer / tab title notification / `scrollIntoView`, unchecked `nurbs` (OCCT) checkbox, opt-in `drop_thin_strands` checkbox, `blend` checked by default. |
+| `app/pipeline.py` | End-to-end orchestrator: loads `.3dm`, analyzes frames, trims/domes/extends/rounds beads, removes thin strands (opt-in), runs `surface_polish.unify_and_smooth()` (passing **`protect_meshes=[...PRONG]`** and **`voxel=smooth_voxel_mm, tile_mm=4.0`** when `smooth_voxel_mm` is non-zero, default `0.02`), exports `out.3dm`, optionally runs legacy `nurbs.export_step()`. |
 | `app/parser.py` | Reads `.3dm` into mm, handles block instances (`InstanceDefinition`/`InstanceReference`), disk mesh cache (`.cache/`), classifies `GEM`/`PRONG`/`STATIC`/`HIDDEN`. |
 | `app/tessellate.py` | OpenCascade tessellation of `rhino3dm.Brep` NURBS (handles "Save Small" files with no cached render meshes). |
 | `app/geometry_engine.py` | Fits stone frames (center, table normal, girdle height, radius, crown angle); matches prongs to stones; computes trim planes. |
 | `app/analysis.py` | Measures prong heights/roundness/tip radius; geometric prong-ownership detection per stone layer; recommends **`round(crown_h * 1.02, 2)`** for standalone prong layers (`Gem 01` → `0.45 mm`, `Gem 03` → `0.15 mm`), **`rec_roundness = 0.75–0.80`**. |
 | `app/trimmer.py` | `manifold3d` watertight plane cut, ellipsoidal dome cap, conformal local edge refinement, Taubin smoothing with `0.08 mm` gem keep-out lock. |
 | `app/extend.py` | Short-prong extension, bead rounding (with lower-wall protection), metal union (`_solid`, `_drop_voids`), lay-flat Z=0, stone resizing, loose-part removal, **`thin_strands()`** opt-in filter (`< 0.10 mm`). |
-| `app/surface_polish.py` | **Core `Mesh (Smooth)` engine (do NOT break — user confirmed `Latest_5` mesh looks "perfect"):** merges all metal via `manifold3d`, removes bore overshoots & boxy castle retainers (inspecting **only `static_meshes`** so standalone prongs are protected), scanline rasterization (`vtk`), optional `_strip_thin_bridges()`, exact narrow-band SDF via `vtkImplicitPolyDataDistance`, **`_groove_preserving_smooth()`** (`sigma_mm=0.078`, `groove_sigma_mm=0.022`, gradient gate `|∇G_0.052| < 0.74`), bore & gem SDF clamping, Marching Cubes + `vtkWindowedSincPolyDataFilter` (`35` iters, `PassBand=0.03`, `max_faces=360000`). |
-| `app/mesh_to_nurbs.py` | **NEW (uncommitted) — Option 2 `Mesh → NURBS` engine:** isolated `pyquadriflow` worker (`ctypes_QuadriFlow.dll`/`.so` direct call with fixed `free_mem(md)` pointer bug), `60k` uniform-scale remesh (`max_input_tris=360k`, `adaptive_scale=False`), 4-phase untangle + flip-guarded normal-only inverse-limit shrinkwrap, exact mirror-symmetric Catmull-Clark tangent masks (`_cc_tangent_weights`), `_smooth_extraordinary_twists()`, Boehm knot-insertion clamping (`_uniform_clamp_matrix`, verified `M=1..16 < 1e-11`), exact `C²` multi-span regular-strip packing up to **`16×16`**, in-place `File3dm` replacement preserving gems/blocks/layers/materials/mm units, `m2n_preview.npz` cache. |
+| `app/surface_polish.py` | **Core `Mesh (Smooth)` engine (preserve quality — user confirmed `Latest_5` mesh looks "perfect"):** merges all metal via `manifold3d`, removes bore overshoots & boxy castle retainers (inspecting only `static_meshes`, subtracting **`protect_meshes` prongs** from the retainer ring tool), **`_tiled_isosurface()`** fine-voxel **`0.02 mm`** tiled SDF builder (`tile_mm=4.0`, lattice shifted `[0.2713, 0.3719, 0.4241]` voxels off round CAD planes, parallel workers sized by free RAM, `vtkCleanPolyData` seam welding; falls back to single coarser grid if `smooth_voxel_mm=0` or `drop_thin_strands=True`), **`_groove_preserving_smooth()`** (`sigma_mm=0.078`, `groove_sigma_mm=0.022`, gradient gate `|∇G_0.052| < 0.74`), bore & gem SDF clamping, `vtkFlyingEdges3D` + `vtkWindowedSincPolyDataFilter` (`30` iters, `PassBand=0.04`, `max_faces=360000`), and **`_repair_watertight()`** (drops smallest extra faces on >2-way edges + `fill_holes`). |
+| `app/mesh_to_nurbs.py` | **Option 2 `Mesh → NURBS` engine:** isolated `pyquadriflow` worker (`ctypes_QuadriFlow.dll`/`.so` direct call with fixed `free_mem(md)` pointer bug), `60k` uniform-scale remesh (`max_input_tris=min(360000, max(60000, 8*target_quads))`, `adaptive_scale=False`), 4-phase untangle + flip-guarded normal-only inverse-limit shrinkwrap, exact mirror-symmetric Catmull-Clark tangent masks (`_cc_tangent_weights`), `_smooth_extraordinary_twists()`, Boehm knot-insertion clamping (`_uniform_clamp_matrix`, verified `M=1..16 < 1e-11`), exact `C²` multi-span regular-strip packing up to **`16×16`**, in-place `File3dm` replacement preserving gems/blocks/layers/materials/mm units, `m2n_preview.npz` cache. |
 | `app/nurbs.py` | Legacy OCCT NURBS pipeline (`export_step`, `smooth_tip`, `extend_to_plane`, `dome_beads`, checkpointed `_blend_isolated`, `_polish_isolated`). |
 | `app/nurbs_polish.py` | Surgical OCCT helpers (`detect_bores`, `clean_azur_bores`, `_retainer_zones`, `trim_and_round_retainers`, `soften_convex_edges`, `edge_dihedral`, `unify`). `_retainer_zones` is also reused by `surface_polish.py`! |
 | `app/brep3dm.py` | Custom openNURBS binary encoder building real valid closed `rhino3dm.Brep` polysurfaces from OCCT solids OR from `mesh_to_nurbs.py` patch grids (`_assemble_once`, `_surface_record`, `_curve_record`). Expects **full clamped knot vectors** (`order + n_cv`, drops `[1:-1]` internally). |
@@ -136,8 +136,8 @@ These were explicitly confirmed by the user across sessions:
 | `app/logging_setup.py` | Timestamped backend logging (keep intact!). |
 | `app/resources.py` | RAM check via `psutil` for safe worker concurrency. |
 
-### `tests/` (61 tests, all passing)
-`test_analysis.py` (2), `test_mesh_to_nurbs.py` (4, **new uncommitted**), `test_pipeline.py` (17), `test_preview_payload.py` (1), `test_refine.py` (2), `test_rhino_version.py` (12), `test_surgical_nurbs.py` (17), `test_tessellate.py` (4), `test_viewer_api.py` (2).
+### `tests/` (65 tests at `e1551d8`)
+`test_analysis.py` (2), `test_mesh_to_nurbs.py` (4), `test_pipeline.py` (17), `test_preview_payload.py` (1), `test_refine.py` (2), `test_rhino_version.py` (12), `test_surgical_nurbs.py` (21 — 4 added by team commits `1fd83cd`..`93b058e`), `test_tessellate.py` (4), `test_viewer_api.py` (2).
 
 ---
 
@@ -242,16 +242,42 @@ User manually tested v1 (`28k`) and uploaded **12 screenshots** in `Tests_all/Me
 
 ---
 
+### 5.9 Team Commits Pulled After `2f68486` (`1fd83cd`..`e1551d8`, Author: `vairag shah`)
+Five commits were pushed to `origin/version1.0` and `origin/test-improve` and pulled locally:
+1. **`1fd83cd` — Protect prongs from the retainer-trim ring in `surface_polish.py`:**
+   - Bug found: the `0.85–1.50×R` retainer-trim ring around small stones cut straight through adjacent prongs (notching the stem and causing sagging after SDF smoothing).
+   - Fix: `unify_and_smooth(..., protect_meshes=...)` subtracts closed `PRONG` solids from the retainer-trim ring tool (bore cuts remain unprotected so bore intrusions are still removed). Added regression test in `tests/test_surgical_nurbs.py`.
+2. **`819e80d` — Fine-voxel (`0.02 mm`) tiled SDF smoothing + watertight repair + download links:**
+   - Built `_tiled_isosurface()` (`tile_mm=4.0`, `clip_mm=0.35`, parallel `ProcessPoolExecutor` workers sized by free RAM at ~`44 B/voxel + 0.4 GB`, `vtkCleanPolyData` seam weld at `1e-5 mm`). Default **`smooth_voxel_mm=0.02`** wired through `app/main.py` (`_check_voxel`: `0` or `0.015–0.08`) and `app/pipeline.py` — eliminates sawtooth rims on thin ~`0.17 mm` castle walls without allocating a ~500 M-voxel single grid.
+   - Added `_repair_watertight()` (drops smallest extra faces on >2-way edges + `trimesh.repair.fill_holes` up to 4 rounds) so stray thin-feature flaws don't drop the main shell inside `mesh_to_nurbs_breps(only_watertight=True)`.
+   - Wired `#dl` and `#dlStep` display immediately after `/api/process`. Added tests for tiled vs single-tile agreement and watertight repair.
+3. **`e08aa24` — Show `#dlMeshNurbs` immediately as "preparing" + speed up async API test:**
+   - `tests/test_mesh_to_nurbs.py` passes `"smooth_voxel_mm": "0"` so the async API test avoids the slower fine-voxel tiled path.
+4. **`93b058e` — Fix tile-seam holes + adaptive `QuadriFlow` input cap:**
+   - Shifted the tiled lattice by `[0.2713, 0.3719, 0.4241] * vx` so flat CAD planes on round coordinates don't straddle tile seam planes with float-rounding disagreement (fixes seam holes; regression test added in `tests/test_surgical_nurbs.py`).
+   - Changed `_quad_remesh()` default `max_input_tris` from fixed `360000` to `min(360000, max(60000, 8 * target_quads))` so coarse targets don't waste time/timeout on 360k-tri inputs while `60k` still receives full `360k` tris.
+5. **`e1551d8` — UI clarity & NURBS progress UX:**
+   - Relabeled `#dl` to `"Download trimmed.3dm (MESH only — not NURBS)"`.
+   - Added live elapsed timer (`MM:SS`, `"usually 2–5 min"`), status explanation, tab-title completion badge (`✓ NURBS ready — ...`), and `scrollIntoView` in `startMeshToNurbs()`.
+
+---
+
 ## 6. Exact Current Git State
 
-- **Branch:** `version1.0` (tracking `origin/version1.0`)
+- **Branch:** `version1.0` (tracking `origin/version1.0`; also matches `origin/test-improve`)
 - **Recent commits:**
-  - `57aab67` *(HEAD, pushed)* — `Version 1.0.1: groove-preserving SDF, +2% prong heights, protect shared prongs, thin-strand option`
+  - `e1551d8` *(HEAD, pushed)* — `UI: label the mesh download as mesh-only and show NURBS preparation progress (timer, message, tab title)`
+  - `93b058e` *(pushed)* — `Fix holes at tile seams in the fine-voxel smoother ... and shrink QuadriFlow input for coarse quad targets`
+  - `e08aa24` *(pushed)* — `Show the editable-NURBS download link immediately (as 'preparing') and keep the async mesh-to-NURBS test off the slow fine-voxel path`
+  - `819e80d` *(pushed)* — `Fine-voxel tiled SDF smoothing for clean thin-plate rims, watertight repair, and wire up download buttons`
+  - `1fd83cd` *(pushed)* — `Protect prongs from the retainer-trim ring in the SDF smoother`
+  - `2f68486` *(pushed)* — `Version 1.0.2: Mesh-to-NURBS (60k QuadriFlow + CC packed Brep), OCCT fixes, and HANDOFF_V2`
+  - `57aab67` *(pushed)* — `Version 1.0.1: groove-preserving SDF, +2% prong heights, protect shared prongs, thin-strand option`
   - `55ed1f9` *(pushed)* — `Version 1.0: exact narrow-band SDF smoothing, bore/retainer fixes, per-layer heights`
   - `96f50d8` *(tag `checkpoint-occt-v1`, local on `handoff/context-and-images`)* — `checkpoint: OCCT surgical upgrade v1 + backend logging (pre-redesign)`
   - `5a10188` *(on `origin/handoff/context-and-images`)* — previous-laptop handoff
   - `f5c9d18` *(on `origin/main`)* — tangent prong tips
-- **User manual check (2026-12-24):** Confirmed `Mesh (Smooth)` looks good and `Mesh → NURBS` (`v2 60k`) is decent; approved committing & pushing to `origin/version1.0`.
+- **User manual check (2026-12-24, at `2f68486`):** Confirmed `Mesh (Smooth)` looks good and `Mesh → NURBS` (`v2 60k`) is decent; approved pushing. *(Team commits `1fd83cd`..`e1551d8` have not yet been benchmarked end-to-end by this session.)*
 - **Untracked user data (NEVER commit):**
   - `DR100180SB-DCRG0366-LJ-R01084.3dm`, `Ring V2.3dm`
   - `Expected/Screenshot 2026-12-23 202326.png`, `Expected/Screenshot 2026-12-23 203724.png`
@@ -273,15 +299,20 @@ User manually tested v1 (`28k`) and uploaded **12 screenshots** in `Tests_all/Me
    - `app/main.py` `_JOBS` is an in-memory dict (last 10 jobs); production needs Redis/DB + disk cleanup.
    - Only tested end-to-end on `DR100180SB` + synthetic torus/test rings — needs testing on **other** jewelry styles (solitaires, eternity bands, bezels, knife-edges, Save Small files).
 
+7. **New items from pulled team commits (`1fd83cd`..`e1551d8`) to verify & consider:**
+   - **Re-benchmark `0.02 mm` tiled SDF → `60k` `Mesh → NURBS`:** Check end-to-end wall time, peak RAM (each `4.0 mm` tile with `P ≈ 41` padding is ~`282³` voxels ≈ `1 GB+` per worker), watertightness, and whether omitting `_refine_narrow_band_exact_sdf` at `0.02 mm` leaves any subtle stepping on flat planes or improves castle rims.
+   - **`drop_thin_strands` disables tiled fine-voxel mode:** In `surface_polish.py` line 408, enabling `drop_thin_strands` forces `tile_mm = None` (falls back to single coarser grid). Consider applying `_strip_thin_bridges` per padded tile.
+   - **UI `tick` interval cleanup in `startMeshToNurbs()`:** `resetNurbs()` resets `dlm.textContent` and hides `#dlMeshNurbs` without clearing `dlm.dataset.busy`, so resubmitting mid-job can leave an old 1-second `tick` interval overwriting the button label. Clear `delete dlm.dataset.busy` (and/or store `M2N_TICK` like `M2N_TIMER`) in `resetNurbs()`.
+   - **`_repair_watertight()` fallback safety:** `trimesh.repair.fill_holes()` only patches simple triangular holes; if repair ever returns `False`, `mesh_to_nurbs_breps()` filters `only_watertight=True` and could silently skip the main shell (raise a clear error or use a stronger hole-repair path).
+   - **Minor `WindowedSinc` drift check:** note `app/surface_polish.py` currently uses `30` iterations / `PassBand=0.04` (earlier v3 notes mentioned `35 / 0.03`).
+
 ### Recommended Next Steps for the New Agent
-1. Have the user restart `uvicorn`, hard-refresh (`Ctrl+F5`), run `DR100180SB`, inspect **`Mesh → NURBS`**, download `.3dm` & open in Rhino, and share screenshots (e.g. `Tests_all/Meshtonurb2/`).
-2. If **`Meshtonurb2` looks clean:** confirm whether to commit & push the uncommitted edits (code only!) to `origin/version1.0`, then test on additional ring styles.
-3. If **`Meshtonurb2` still shows ripples / soft slits / `x = ±8.93` pocket error:**
-   - Inspect the exact `x = ±8.93, z ≈ 0.0` region and `Gem 03` ridges.
-   - Evaluate the two highest-leverage upgrades:
-     - **(a) Direct SDF → pure-quad Surface Nets / Manifold Dual Contouring** (bypass `QuadriFlow` entirely for zero twists & identical ridge symmetry in ~0.5s), OR
-     - **(b) True Loop-Schaefer / Peters `G¹` extraordinary corner patches** / localized 1-ring Catmull-Clark refinement.
-4. **If client approves `Rhino.Compute`:** replace `mesh_to_nurbs.py` + `brep3dm.py` with a headless Rhino 8 plugin running native `.3dm` I/O + `ShrinkWrap → QuadRemesh → ToSubD → ToNURBS` (and optional Gemini Vision QA critic loop).
+1. Run `.\.venv\Scripts\python.exe -m pytest -v` on `e1551d8` (expect 65 tests), verify `0.02 mm` tiled SDF end-to-end on `DR100180SB-DCRG0366-LJ-R01084.3dm` (latency, RAM, rim quality, `Mesh → NURBS` deviation & `flipped_quads`), and fix the minor `dlm.dataset.busy` / `tick` timer leak in `index.html`.
+2. Verify `trimmed_mesh_to_nurbs.3dm` inside **Rhino** (Zebra stripes, control-point editing, boolean/trim ops, `46.78 MB` open/edit responsiveness) and test on **other** jewelry styles (solitaires, eternity bands, bezels, knife-edges, Save Small files).
+3. Push `Mesh → NURBS` quality & architecture further (audit **all** aspects: speed, `.3dm` file size, editability, manufacturing safety, sharp-edge preservation, and error handling):
+   - Inspect `x = ±8.93, z ≈ 0.0` shoulder/shank pocket deviation and `Gem 03` `0.030 mm` avg slit error.
+   - Evaluate **(a) Direct SDF → pure-quad Surface Nets / Manifold Dual Contouring** (bypass `QuadriFlow` entirely for zero twists & identical ridge symmetry in ~0.5s), **(b) True Loop-Schaefer / Peters `G¹` extraordinary corner patches** or localized 1-ring Catmull-Clark refinement, **(c) per-tile `_strip_thin_bridges`**, **(d) `compare.py` wired to `Mesh → NURBS`**, and **(e) streaming/binary preview instead of `8.36 MB` base64 JSON**.
+4. **If client approves `Rhino.Compute`:** replace `mesh_to_nurbs.py` + `brep3dm.py` with a headless Rhino 8 plugin running native `.3dm` I/O + `ShrinkWrap → QuadRemesh → ToSubD → ToNURBS` (and optional Gemini Vision QA critic + natural-language recipe layer).
 
 ---
 

@@ -197,3 +197,71 @@ def test_unfold_triangles_removes_inverted_cap():
     fixed, rounds = sp._unfold_triangles(bad)
     assert rounds >= 1 and fixed.is_watertight
     assert np.degrees(fixed.face_adjacency_angles.max()) <= 110.5
+
+
+def test_quad_remesh_rejects_nonfinite_and_detects_fine_proxy(monkeypatch):
+    # 1) _needs_qf_proxy ignores normal small/clean meshes
+    sphere = trimesh.creation.icosphere(subdivisions=2, radius=1.0)
+    assert not m2n._needs_qf_proxy(sphere)
+
+    # 2) _count_inverted_patches returns 0 for a flat bilinear patch and >0 for a folded patch
+    u = np.linspace(0, 1, 4)
+    flat = np.zeros((1, 4, 4, 3))
+    for i in range(4):
+        for j in range(4):
+            flat[0, i, j] = [u[i], u[j], 0.0]
+    assert m2n._count_inverted_patches(flat) == 0
+    folded = flat.copy()
+    folded[0, 1, 0, 0] = 1.6
+    folded[0, 2, 0, 0] = -0.6
+    folded[0, 1, 1, 0] = 1.6
+    folded[0, 2, 1, 0] = -0.6
+    assert m2n._count_inverted_patches(folded) == 1
+
+    # 3) _quad_remesh rejects NaN vertices instead of letting df<0 silently pass as 0
+    class _FakeProc:
+        def __init__(self, target, args):
+            self._out = args[0][1]
+            self.exitcode = 0
+        def start(self):
+            np.savez(self._out, v=np.full((4, 3), np.nan), f=np.array([[0, 1, 2, 3]]))
+        def join(self, timeout=None): pass
+        def is_alive(self): return False
+        def close(self): pass
+
+    monkeypatch.setattr(m2n.mp, "Process", _FakeProc)
+    with pytest.raises(RuntimeError, match="non-finite"):
+        m2n._quad_remesh(sphere, 100)
+
+
+def test_default_smooth_voxel_uses_single_grid():
+    import inspect
+    from app import pipeline
+    assert inspect.signature(pipeline.process).parameters["smooth_voxel_mm"].default == 0.036
+    # Verify _build_qf_proxy produces a closed watertight manifold mesh on a synthetic solid
+    box = trimesh.creation.box(extents=(2.0, 2.0, 2.0))
+    px = m2n._build_qf_proxy(box, voxel=0.1, gauss_mm=0.025, max_faces=20000)
+    oe, nm = sp._edge_topology(px)
+    assert px.is_watertight and oe == 0 and nm == 0 and sp._signed_volume(px) > 0
+
+
+def test_score_quad_mesh_flags_nonfinite_and_shortfall():
+    box = trimesh.creation.box(extents=(2.0, 2.0, 2.0))
+    bv = np.asarray(box.vertices, np.float64)
+    # 6 outward quad faces of the unit cube
+    qf = np.array([
+        [0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4],
+        [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5],
+    ], dtype=np.int64)
+    # Normalize winding outward
+    t1 = bv[qf[:, [0, 1, 2]]]; t2 = bv[qf[:, [0, 2, 3]]]
+    vol = (np.einsum("ij,ij->i", t1[:, 0], np.cross(t1[:, 1], t1[:, 2])).sum()
+           + np.einsum("ij,ij->i", t2[:, 0], np.cross(t2[:, 1], t2[:, 2])).sum()) / 6.0
+    if vol < 0:
+        qf = qf[:, ::-1].copy()
+    sc = m2n._score_quad_mesh(bv, qf, box, target_quads=6)
+    assert sc is not None and sc["df_neg"] == 0 and sc["ok"] is True
+    sc_short = m2n._score_quad_mesh(bv, qf, box, target_quads=100)
+    assert sc_short is not None and sc_short["ok"] is False
+    bad_v = bv.copy(); bad_v[0, 0] = np.nan
+    assert m2n._score_quad_mesh(bad_v, qf, box, target_quads=6) is None

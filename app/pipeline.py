@@ -122,7 +122,7 @@ def process(input_path: str, output_path: str, prong_height_mm: float,
             nurbs_path: str | None = None, nurbs3dm_path: str | None = None, blend: bool = False,
             clean_bores: bool | None = None, trim_retainers: bool | None = None,
             soften_edges: bool | None = None, smooth_metal: bool | None = None,
-            smooth_sigma_mm: float = 0.078, drop_thin_strands: bool = False, smooth_voxel_mm: float | None = 0.02):
+            smooth_sigma_mm: float = 0.078, drop_thin_strands: bool = False, smooth_voxel_mm: float | None = 0.036):
     """extend: raise prong / bead tips that end below the requested height up to it.
     join_metal: write all metal as one fused mesh. lay_flat: turn the ring so it rests on Z = 0, finger axis up.
     drop_curves: leave construction curves out of the output.
@@ -132,7 +132,8 @@ def process(input_path: str, output_path: str, prong_height_mm: float,
     before anything is measured, so prong heights follow the resized stones.
     keep_prongs: with join_metal, fuse only the body and leave the prongs as separate objects.
     round_beads: dome the bead tips of a micro setting (beads modelled as blocks inside a larger body).
-    smooth_voxel_mm: voxel size of the metal-smoothing field (blend / smooth_metal). 0.02 keeps thin plate rims clean and is
+    smooth_voxel_mm: voxel size of the metal-smoothing field (blend / smooth_metal). Default 0.036 uses the fast exact
+    narrow-band single-grid SDF (much cleaner decimation for Mesh -> NURBS); values < 0.032 use the tiled fine-voxel path.
     built in tiles (a few minutes on a full ring); 0 / None uses one coarser grid (~0.04 mm, about a minute) with serrated thin rims.
     nurbs_path: also write the result as exact NURBS solids to this STEP file (see app/nurbs.py);
     nurbs3dm_path: and / or as a .3dm of real polysurfaces (see app/brep3dm.py)."""
@@ -353,7 +354,7 @@ def process(input_path: str, output_path: str, prong_height_mm: float,
                 static_meshes=[replacements.get(p.index, p.mesh) for p in metal if p.kind == "STATIC"],
                 protect_meshes=[replacements.get(p.index, p.mesh) for p in metal if p.kind == "PRONG"],
                 drop_thin_strands=bool(drop_thin_strands),
-                **({"voxel": float(smooth_voxel_mm), "tile_mm": 4.0} if smooth_voxel_mm else {}),
+                **({"voxel": float(smooth_voxel_mm), **({"tile_mm": 4.0} if float(smooth_voxel_mm) < 0.032 else {})} if smooth_voxel_mm else {}),
             )
             layer = max(metal, key=lambda p: float(p.mesh.area)).index
             members = [p.index for p in metal]

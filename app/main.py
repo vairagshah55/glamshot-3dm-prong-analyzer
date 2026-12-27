@@ -227,7 +227,7 @@ def api_process(file: UploadFile = File(...), prong_height_mm: float = Form(...)
                 nurbs: bool = Form(False), blend: bool = Form(False),
                 clean_bores: bool | None = Form(None), trim_retainers: bool | None = Form(None),
                 soften_edges: bool | None = Form(None), smooth_metal: bool | None = Form(None),
-                smooth_sigma_mm: float = Form(0.078), smooth_voxel_mm: float = Form(0.02), rhino_version: int = Form(CURRENT_RHINO)):
+                smooth_sigma_mm: float = Form(0.078), smooth_voxel_mm: float = Form(0.036), rhino_version: int = Form(CURRENT_RHINO)):
     _validate(prong_height_mm, tip_roundness, mode, finish, quality)
     _check_voxel(smooth_voxel_mm)
     _check_sigma(smooth_sigma_mm)
@@ -516,7 +516,7 @@ def process_3dm(file: UploadFile = File(...), prong_height_mm: float = Form(...)
                 nurbs: bool = Form(False), blend: bool = Form(False),
                 clean_bores: bool | None = Form(None), trim_retainers: bool | None = Form(None),
                 soften_edges: bool | None = Form(None), smooth_metal: bool | None = Form(None),
-                smooth_sigma_mm: float = Form(0.078), smooth_voxel_mm: float = Form(0.02), rhino_version: int = Form(CURRENT_RHINO)):
+                smooth_sigma_mm: float = Form(0.078), smooth_voxel_mm: float = Form(0.036), rhino_version: int = Form(CURRENT_RHINO)):
     """Plain API: upload .3dm, get the trimmed .3dm back (nurbs=true returns editable NURBS polysurfaces)."""
     _validate(prong_height_mm, tip_roundness, mode, finish, quality)
     _check_voxel(smooth_voxel_mm)
