@@ -1,13 +1,92 @@
 # `glamshot-3dm-prong-analyzer` — Complete Engineering Handoff (`HANDOFF_V2.md`)
 
 > **Updated:** 2026-12-28 (`IST`, `+05:30`)
-> **Branch:** `version1.0` (tracking `origin/version1.0`; latest pushed base before this commit was `3acc41f`)
-> **Python / Tests:** Python `3.13.7` in `.venv/`, **`77 passed, 443 warnings` (`191.56s`)** at `3acc41f`; after the `Meshtonurb3` fixes, `tests/test_audit_fixes.py` + `tests/test_mesh_to_nurbs.py` passed (**`16 passed, 221 warnings`, `137.94s`**) and `node --check` passed on the `app/static/index.html` module script (`exit=0`) *(note: `numpy 2.6.0rc1` causes VTK `result.shape = shape` deprecation warnings)*.
-> **Current User Visual Verdict (2026-12-28):** *"The current jewel looks fine visually, there are minor improvements to make, but overall it looks okay."*
+> **Branch:** `version1.0` at **`3bdd03b`** (pushed to `origin/version1.0`; the seam-line fix in **Section 0** is in the working tree, not committed)
+> **Python / Tests:** Current working tree: all 84 tests pass (run in groups; the async Mesh-to-NURBS API test needs about 2 min on its own). Earlier: Python `3.13.7` in `.venv/`, **`77 passed, 443 warnings` (`191.56s`)** at `3acc41f`; after the `Meshtonurb3` fixes (`3bdd03b`), `tests/test_audit_fixes.py` + `tests/test_mesh_to_nurbs.py` passed (**`16 passed, 221 warnings`, `137.94s`**) and `node --check` passed on the `app/static/index.html` module script (`exit=0`) *(note: `numpy 2.6.0rc1` causes VTK `result.shape = shape` deprecation warnings)*.
+> **Current User Priority (2026-12-28):** Visually the ring is acceptable overall (smaller items like prong rounding/heights can wait). **The #1 blocker is now real CAD-designer feedback from Rhino: far too many rectangular NURBS Brep face seam lines across the ring body** (see **Section 7** below for exact measured numbers, verification of an independent agent's brief, and **potential** — not yet finalized — fixes).
 > **Companion docs:**
 > - `AGENTS.md` — auto-loaded workspace context & original `Current/` vs `Expected/` defect list.
 > - `CONVERSATION_HANDOFF.md` — verbatim transcript from the previous laptop (up through `5a10188`).
 > - **This file (`HANDOFF_V2.md`)** — complete engineering state, chronology, root causes, test results, rejected experiments, and next steps for seamless handoff.
+
+---
+
+## 0. READ FIRST — Large-face NURBS, Rhino 5 by default (2026-12-28, uncommitted)
+
+**The designer uses Rhino 5.** Files are Rhino 5 unless another version is picked (`DEFAULT_RHINO` in `app/main.py`). Rhino 5 has no SubD, so SubD is an opt-in checkbox shown only for Rhino 7/8. Sprues are out of scope: the designer removes them.
+
+**"No lines at all" is not possible in Rhino 5 with any tool, paid or free.** A closed solid with 33 holes needs face edges, and Rhino stores and draws them. We make few, long ones, and hide the isocurves (`WireDensity = -1`).
+
+**Method (`app/surface_fit.py`, the default; `layout="quads"` is the old route in 0.1):** split the smooth mesh into large regions -> unroll each one flat -> fit one trimmed bicubic B-spline per region -> join along shared seam curves -> closed Brep. No QuadriFlow, no new dependency. If it fails on a body, that body falls back to the quad grid with a quality note.
+
+**Real ring, end to end (Rhino 5 file)**
+
+| | Quad grid (0.1) | Large faces |
+|---|---|---|
+| Faces / edges | 2,653 / 6,657 | 152 / 621 |
+| Total edge length | 3,029 mm | 902 mm |
+| Largest distance to the smooth mesh | 0.31 mm | 0.020 mm |
+| Largest seam gap, measured along the whole edge | not measured | 0.021 mm (99% of edges under 0.003 mm in a trial at the same settings) |
+| Run time | about 20 min | about 3 min |
+| File | 19.1 MB | 17.9 MB |
+
+Checked with OpenCascade on the exact surfaces and trims in the file: one valid closed solid. Edits: cut in half, slab, two drilled holes, and 36 random balls/posts/cut posts over the ring all gave a valid solid with the right volume. One ball union at the bottom of the shank gave two solids (wrong) and is unexplained. **Not yet opened in real Rhino 5.**
+
+**What made seams fail, and the rule each one led to**
+- **Measure the gap between points, not at them.** Edges matched to 0.003 mm at their points and were up to 1.7 mm off between them. `_Seams.true_gap` samples the whole edge; `gap_max_mm` and edge tolerances use it.
+- A flat picture whose border nearly touches itself makes the surface buckle: `_too_close` refuses it and the region is split.
+- Smoothing pulled seams across small grooves or out of the area a surface covers: `_seam_line` and the checks in `Chart.set_trims`.
+- Surfaces ran unsupported up to the seam: seam points are now fit data (`Chart.border`).
+- Trims come from the flat picture, not closest-point search, which folds and tangles. `refine` adds points only where the gap is over 0.003 mm.
+- Tried without benefit: rounding sharp mesh edges first, stiffer fitting, refitting neighbours to each other's slope.
+
+**`tessellate.brep_to_shape` is not a fair check of these files.** rhino3dm does not expose 2D trims, so it re-projects edges and reports self-intersections that are not in the file. It is good enough for the viewer (up to about 0.3 mm off in small spots, not watertight).
+
+**Also fixed:** SubD files now show their metal in the viewer (`parser._subd_mesh`).
+
+**Open**
+- Designer to open and edit the file in real Rhino 5.
+- A few creased spots remain on seams (angle p99 16 deg, max 150 deg at tiny sharp features).
+- Coarse input meshes give far more control points than needed (a 64x32 torus: 175,000).
+
+### 0.1 Earlier the same day: quad-grid seam work (now `layout="quads"` and the fallback)
+
+Section 7 below is the investigation that led here; where it disagrees with this section, this section is current.
+
+**What changed**
+- **`app/quad_layout.py` (new):** patch layout. Seams run only from extraordinary vertices (EVs) straight on until they meet another seam (motorcycle graph), so EVs sit at patch corners and every region is one multi-span bicubic face. Replaces the greedy `16x16` packer (`_pack_regular_faces`, `_uniform_clamp_matrix`: removed). Tubes that wrap onto themselves are cut automatically, so the torus fallback problem is gone.
+- **One Brep edge per seam run** instead of one per quad (`_build_closed_brep`).
+- **Tangent bug fixed:** `_build_halfedge` stores diagonal `opps[j]` between `ring[j-1]` and `ring[j]`, but the Catmull-Clark tangent mask assumed `ring[j]` and `ring[j+1]`. Every EV had a skewed tangent plane. `_smooth_extraordinary_twists` was masking this and is replaced by a least-squares solve (`fair_corner_twists`).
+- **`app/subd3dm.py` (new):** writes the same surface as a single Rhino SubD (Rhino 7+), pure Python, no new dependency. Route `/api/download-mesh-subd/{job}`. Its limit surface is the fitted surface, because the shrinkwrap already solves for control points. Rhino draws SubD control edges as thin lines unless hidden per display mode.
+- **Viewer:** on the Mesh -> NURBS tab, "Edges" draws the true face boundaries.
+- **New stats:** `nurbs_edges`, `seam_length_mm`, `control_points`, `extraordinary_points`, `seam_angle_p99_deg`, `seam_angle_max_deg`, `subd_mb`.
+
+**Measured on the same cached quad mesh (`qf_vf_px40_g40.npz`)**
+
+| | Before | After |
+|---|---|---|
+| Brep faces | 9,280 | 2,424 |
+| Brep edges | 46,864 | 6,060 |
+| Quad edges with normals > 5 deg apart | 2,317 | 9 |
+| File size | 43.3 MB | 12.7 MB |
+
+**Real ring, end to end (`convert_3dm` on the current smoothed output, Rhino 7 files)**
+- NURBS file: one valid, solid Brep, 2,653 faces, 6,657 edges, 3,029 mm of seams, seam angle p99 2.15 deg, max 13.6 deg. SubD file: one valid, solid SubD object. 25 stones kept in both.
+- **Folded-quad failure fixed.** On this mesh none of the three QuadriFlow candidates met the quality gate; the best (`proxy40_s0`) had 154 folded quads, and shrinkwrap phase 4 left one, which aborted the job. `_repair_folded_quads` now solves for the corners of such a quad together (4 points moved, at most 0.07 mm). The integrity check was not loosened.
+- **Surface accuracy (not fixed):** smoothed mesh -> NURBS p95 0.013 mm, p99 0.052 mm, max 0.277 mm; 59 spots exceed 0.05 mm. The two worst (about 1 mm wide) are near (-3.30, -3.38, 7.61) and (-1.76, -0.23, 8.63), before lay-flat. Most of the worst spots are beside folded QuadriFlow input quads, so the quad mesh is the place to look. 4 patches have inverted normal samples. The job reports these as quality notes.
+- **Run time:** 1,207 s from scratch, of which about 18 min is QuadriFlow (three candidates, all below the gate). With the quads cached, the rest takes about 2 min.
+
+**Tested and ruled out (do not repeat without a new reason)**
+- **QuadWild-BiMDF (GPL-3):** built and run with 12 settings. 1,756-2,149 patches and 767-893 EVs, against 2,424 and 956 for QuadriFlow on the same ring; at equal density 19% fewer patches but about twice the p95 distance. "A few hundred faces" is not reachable: genus 33 alone forces about 256 valence-5 points.
+- **Keeping original CAD faces where nothing changed:** 89% of the finished surface is within 0.02 mm of the raw CAD (805 faces), but with the new layout the estimated saving no longer justifies the trimming and blending work.
+- **Exact OpenCascade union of all metal:** one-shot fuse returns a null shape; many touching pairs time out or give invalid results. Object 7 does not convert to a valid OCCT solid.
+- **Running the QuadriFlow retry candidates in parallel:** each peaks at about 3.5 GB RAM.
+
+**Open**
+- Have the CAD designer open both files in real Rhino; only `rhino3dm` read-back has been verified.
+- Remaining seams are concentrated in the castle row and heads.
+- `mesh_to_nurbs` warnings do not yet gate on NURBS->mesh distance (the dent direction).
+- Next for surface quality: untangle or re-mesh locally where QuadriFlow returns folded quads (see the spots above).
 
 ---
 
@@ -18,7 +97,7 @@
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 
-# Run full automated test suite (~3m11s, 77 tests)
+# Run full automated test suite (91 tests; several minutes, faster split over 3-4 terminals)
 .\.venv\Scripts\python.exe -m pytest -v
 
 # Run targeted audit + Mesh-to-NURBS tests (~2m18s, 16 tests)
@@ -150,31 +229,83 @@ Stats: `ms edges <0.02=568` (confirms `0.036 mm` default ran), `Q≈57,878 → 9
 
 ---
 
-## 7. Known Minor Issues & Prioritized Next Steps
+## 7. #1 Active Problem — CAD Reviewer Feedback: Dense NURBS Seam Lines (Evaluated 2026-12-28)
 
-Overall the jewel looks **visually acceptable** now with only minor improvements left.
+> **Status:** **Investigated and measured only — NO production code changed** (trial edits were reverted back to clean `3bdd03b` per user request; clone of `quadwild-bimdf` in scratch was cancelled). Everything under **7.4** is listed strictly as **potential fixes/hypotheses to benchmark**, not guaranteed outcomes.
 
-### A. Quick Manual Verification Still Pending
-1. **Fresh end-to-end `DR100180SB` run** after the `gauss_mm=0.018` + `n_max` scoring edits (check groove depth across all 28 valleys, `s1`/`s2`/`s3`/`s7`, and wall time).
-2. **Browser check (`Ctrl+F5`):** click a part, turn Identify off (and/or open Close-up/Measure), switch `Mesh (Smooth)` → `Mesh → NURBS` — confirm the ring does **not** ghost-highlight.
-3. **Desktop Rhino check:** open an exported `out_mesh_nurbs.3dm` in Rhino to confirm Zebra stripes, control-point editability, boolean/trim operations, and interactive speed.
-4. **Full suite re-run:** run full `pytest -v` (77 tests) whenever modifying geometry further; pin stable `numpy` (`<2.6`) when ready to remove the 200+ VTK deprecation warnings.
+### 7.1 What the CAD Reviewer Saw (Rhino Screenshot)
+- **Main complaint (real CAD blocker):** The ring body is covered in a dense patchwork of **green rectangular NURBS Brep surface seams** (`ON_BrepFace` edges) — *not* flat triangle polygons. In Rhino, that hurts `FilletEdge` / `Boolean` stability, clutters reflection inspection, and makes models heavier/slower to edit.
+- **Direct visual inspection of the uploaded Rhino screenshot** (`media_1798460408451_30a88c6c.jpg`, close-up with a Google Meet overlay):
+  - **Left smooth shank:** Clearly shows **brickwork of rectangular `16×16` and skinny `1×16` / `1×N` strips** running across a completely smooth regular region with zero visible EVs.
+  - **Middle / right scalloped castle rail around 2 round azur holes:** Azur holes look round and the horizontal strut looks clean, **but** the rail has dense irregular `1×1` patches hugging scattered extraordinary vertices (`EVs`) plus wavy/bumpy shaded castle walls (matching `s4`/`s5`/`s6`).
+  - **Separate unconfirmed note from the independent agent's brief:** Mentioned "three red-circled leftover protruding sprues/bridges/tags" and sacrificial raised size tags (like `12`) on pins inside the shank. **That was NOT visible in `media_1798460408451_30a88c6c.jpg`** — confirm the exact circled screenshot with the user/CAD reviewer before writing any deletion logic.
 
-### B. Minor Visual / Geometry Improvements (Highest Impact First)
-1. **Replace `pyQuadriFlow`** to eliminate random `1e-6 mm` basin roulette, rare dents/pinches (`s1`/`s2`/`s3`/`s7`), and slow 3-candidate retries:
-   - **Open-source:** benchmark **`Instant Meshes`** (BSD-3-Clause, deterministic, faster, crease-aligned + adaptive density) directly on `tmp_o3ofje5/out.3dm`.
-   - **Commercial (if client approves):** **`Rhino.Compute`** (`ShrinkWrap → QuadRemesh → ToSubD → ToNURBS` + native `.3dm` I/O, replacing `mesh_to_nurbs.py` and `brep3dm.py`).
-2. **Deepen remaining `0.15 mm` castle grooves (`s4`/`s5`/`s6`):** uniform `~60k` quads (`~0.12 mm` edge) cannot cleanly descend and climb a `0.15 mm`-wide, `0.25 mm`-deep slot. Use **adaptive curvature-weighted quad density** (if switching remesher) or **localized 1× Catmull-Clark refinement** around `M→N > 0.04 mm` / castle grooves / shoulder steps / thin struts followed by constrained shrinkwrap.
-3. **Surface fairness:** evaluate **Peters-style `G¹` extraordinary patches** to eliminate residual `p50=3.05° / p95=10.40°` spoke normal jumps around valence `!= 4` vertices; test `steps=4` preview option.
-4. **File size & packing:** optimize rectangle packing heuristics in `_pack_regular_faces` (current output ~`43–47 MB`, `~9,100–9,300` faces).
+### 7.2 Exact Verified Measurements (Actual Disk Data)
 
-### C. Deferred Production / UX / Generalization Items
-- Wire `app/compare.py` to `Mesh → NURBS` (currently OCCT only) and reuse stored `lay_flat_xform` instead of unnecessary ICP.
-- Replace `~8–10 MB` base64 JSON preview with binary typed-array / compressed progressive streaming.
-- Replace in-memory `_JOBS` / daemon threads with SQLite job store + single bounded geometry worker + disk artifact cleanup.
-- Smoke-test `Dockerfile` + bundled Linux `ctypes_QuadriFlow.so` inside Linux Docker.
-- Test and add feature-zone protection on other ring styles: **solitaires, eternity bands, pavé halos, full bezels, knife-edges, channel baguettes, engravings, inch/cm files, Save Small files**.
-- Manufacturing readiness checks: finger-bore circularity protection, configurable min wall thickness, post-NURBS gem bearing-seat check, alloy-density weight report.
+**A. Face-span breakdown of `tmp_o3ofje5/out_mesh_nurbs.3dm` (`3bdd03b`-era output, `9,146` faces, `43,952` edges, `57,830` verts):**
+- **`1×1` single faces:** **`5,606` (`61.3%`)**
+- **`1×N` skinny slivers:** **`2,736` (`29.9%`)** — including **`861` of `1×2`**, **`566` of `1×16`**, **`343` of `1×3`**, `186` of `1×4`, `156` of `1×5`, `117` of `1×6`, `112` of `1×7`, `77` of `1×8`, `60` of `1×9`, `51` of `1×10`
+- **`2×N` strips:** **`438` (`4.8%`)** — including `132` of `2×16`, `66` of `2×2`, `59` of `2×3`
+- **`≥3×3` grids:** **only `366` (`4.0%`)**
+- **Takeaway:** **`91.2%` (`8,342/9,146`) of all faces are `1×1` singles or `1×N` slivers!**
+
+**B. Why it happens — TWO separate root causes measured on `qf_vf_px40_g40.npz` (`V=62,202, Q=62,266`):**
+1. **Our greedy `pack_max = 16` raster packer in `app/mesh_to_nurbs.py` (`_pack_regular_faces`):**
+   - Hard-caps every sheet at `16×16`, shoots blindly along arbitrary `fi0`'s `+u` edge, hits earlier strips sideways, and strands **`2,024` completely regular all-valence-4 quads as `1×1` singles** plus **`2,947` `1×N` slivers** (including the `1×16` brick walls on the smooth left shank!).
+   - In a **scratch-only** comparison (`pack16` vs `multipass(128)`, keeping exact `C²` geometry to `1.58e-16`), `pack128` yielded `faces: 9,280 → 4,999 (-46.1%)`, `edges: 46,864 → 20,229 (-56.8%)`, `size: 43.35 → 21.99 MB (-49.3%)`, `extra_reg 1×1: 2,024 → 173`, `1×N slivers: 2,947 → 473`, single patches up to `66×91`, `66×77`, `39×128`, and passed `IsValid=True, IsSolid=True` across Rhino 5/6/7/8. *(Caveat: a pure EV-free `40×24` torus wrapped completely around itself, failed the unique-vertex check, and fell back to `960` singles — periodic wrap trimming MUST be fixed before shipping any `pack128` packer.)*
+2. **Scattered `QuadriFlow` extraordinary vertices (EVs):**
+   - `qf_vf_px40_g40.npz` has **`956` EVs (`1.54%`)**: **`350` valence-3 + `606` valence-5** (`4,080` outgoing EV half-edges).
+   - Euler characteristic check: `sum(4 - val) = 350 - 606 = -256` (`genus = 33`, forced by the 25 azur holes + inner shank + gallery arches). That means **~`700` of the `956` EVs (`73%`) are unnecessary cancelling `+1 / -1` dipole pairs** scattered by `QuadriFlow`.
+   - Those `956` EVs force **`3,478` faces (`5.59%` of quads, and `~70%` of the `4,999` faces even after `pack128`!)** to remain `1×1` singles under our uniform `C²` cubic B-spline scheme.
+
+**C. Codebase & toolchain facts verified for a new agent (2026-12-28):**
+- **`app/brep3dm.py`:** Pure Python openNURBS binary encoder decoded via `rhino3dm.CommonObject.Decode` (does **NOT** wrap C++ `openNURBS`). `_surface_record(rational, orders, counts, cvs, ku, kv)` encodes per-face `orders`, so **mixed degree `(3,3)` / `(4,4)` / `(5,5)` inside one `ON_Brep` is structurally supported** (shared 3D `c3` edge curves would need exact degree elevation + Rhino 5/6/7/8 readback verification).
+- **`rhino3dm 8.35.0` `SubD` bindings:** `SubD` exists (`Decode`, `Encode`, `Subdivide`, etc.), **but** there is **NO** `AddVertex` / `AddEdge` / `AddFace` / `CreateFromMesh`, **NO** `File3dm.Objects.AddSubD`, and **NO** `Brep.CreateFromSubD`. Pure-Python `ON_SubD` export would require reverse-engineering an undocumented binary format (risky); a tiny MIT-licensed C++ `openNURBS` CLI (`ON_SubD::CreateFromMesh`) would be much cleaner if ever desired.
+- **Shrinkwrap target (`app/mesh_to_nurbs.py`):** `_shrinkwrap_limit` **already** projects onto the untouched `src_m` (`out.3dm`), **NOT** onto the `0.040–0.045 mm` SDF proxy.
+- **Artifact removal (`app/extend.py`):** Only `loose_parts()` (unattached parts, `gap_mm=0.1, max_share=0.05`, skips `PRONG`) and opt-in `thin_strands()` (hair-thin stray wires `< 0.10 mm` thick, `< 0.05 mm³`). **No detector exists for *attached* sprues, bridges, or raised size tags (like `12`) on pins inside the shank.**
+- **Local Windows C++ toolchain:** `CMake` (`C:\Program Files\CMake\bin\cmake.exe`), `git`, `g++` (`C:\msys64\ucrt64\bin\g++.exe`), and **Visual Studio 2022 BuildTools** (`C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools`) are installed (`ninja`, `cl`, `msbuild` are not on default `PATH` — use VS generator or Developer Prompt).
+- **Pre-exported benchmark mesh in scratch:** `ring_out.obj` (`V=179,936, F=360,000, wt=True`, exported from `tmp_o3ofje5/out.3dm`) sits in conversation `c0f101a3` scratch `qw_bench/ring_out.obj`.
+
+### 7.3 Evaluation of the Independent Agent's Brief
+- **Confirmed right / high value:**
+  - The CAD seam-density diagnosis is 100% real and explains why `FilletEdge`/`Boolean`/inspection/Rhino speed suffer.
+  - **`QuadWild-biMDF` (`cgg-bern/quadwild-bimdf`) is likely a stronger candidate than `Instant Meshes`:** web-verified that `Instant Meshes` outputs **quad-dominant** meshes by default and its pure-quad mode (`-d`) just applies a subdivision split pass that quadruples face count (still scatters poles, no macro-patch layout). `QuadWild-biMDF` uses open-source `libSatsuma` (`-DQUADRETOPOLOGY_WITH_GUROBI=OFF -DSATSUMA_ENABLE_BLOSSOM5=0`, no Gurobi needed) and outputs an explicit coarse patch layout (`_rem_p0.obj` / `.patch`).
+  - Macro-patch `ON_NurbsSurface` packing (1 macro 3D edge curve per shared macro-patch side, eliminating split sub-trims) attacks the root seam complaint directly.
+  - Passing groove polylines as `.sharp` alignment hints is worth exploring (keep surfaces smoothly rounded, not razor-sharp `C⁰` creases).
+  - `rhino3dm` `SubD` API caveat is 100% accurate.
+- **Overstated / inaccurate / poor fits in that brief:**
+  - *"Project shrinkwrap onto un-smoothed original mesh"* — `mesh_to_nurbs.py` **already** projects onto `src_m` (`out.3dm`); projecting onto the raw pre-SDF CAD Brep would re-introduce un-blended joins and bore intrusions unless zone-masked.
+  - *"Skip SDF proxy on clean regions"* — `raw_s0` is already fallback candidate #3; `pyQuadriFlow` failed worse on raw `out.3dm`. Only worth re-testing **after** changing remesher.
+  - *"Use `OpenVDB` (~0.015 mm)"* — poor fit on Windows / Python `3.13.7` (no reliable `pyopenvdb` pip wheels); only reconsider on Linux Docker.
+  - *"Pass an arbitrary curvature sizing field (`0.05–0.07 mm` vs `0.4–0.8 mm`) into `QuadWild-biMDF`"* — documented `QuadWild-biMDF` config files expose **global** `remesh_edge_length`, `scaleFact`, `alpha`, and `sharp_feature_thr` / `.sharp`, **not** a plug-and-play per-vertex custom sizing-field map.
+  - *"Face count drops from ~9,000 to a few hundred"* — likely optimistic for a genus-33, 25-hole scalloped multi-row ring (still expect potentially **`~500–2,000+` patches**, though far cleaner than `9,146`).
+  - *"Bicubic `(3,3)` cannot achieve exact `G¹` around an EV"* — slightly imprecise (split/reparameterized Peters bicubic schemes exist); the practical suggestion to elevate only the EV 1-ring to `(4,4)` / `(5,5)` is still sound.
+  - *"Three red-circled sprues/tags"* — not shown in the uploaded screenshot; verify before acting.
+  - **GPL-3.0 nuance:** `QuadWild-biMDF` is GPL-3.0 (and disable `BLOSSOM5` due to restrictive research license). Server-side CLI invocation typically avoids triggering GPL source disclosure for a hosted SaaS (unlike AGPL), *whereas bundling/distributing binaries to clients carries GPL obligations* — confirm legally before external distribution.
+
+### 7.4 Potential Fixes to Evaluate & Benchmark (Not Finalized — Treat as Hypotheses)
+1. **Potential quick win — Fix `_pack_regular_faces` (pure Python, zero new deps):**
+   - Replace `pack_max = 16` greedy raster growth with a multi-pass area-vs-perimeter packer (`max=128`, with **proper periodic-wrap trimming** so EV-free tori don't fall back to singles!).
+   - *Expected upside (already seen in scratch on `qf_vf_px40_g40.npz`):* ~`9,280 → ~5,000` faces, `~46.9k → ~20.2k` edges, `~43.4 → ~22.0 MB`, eliminates `1×16` shank brickwork. *Limitation:* does **not** remove `QuadriFlow`'s `956` EVs (`3,478` EV-touching `1×1` faces) or castle-rail dents/waviness.
+2. **Potential edge cleanup — Merge contiguous shared `ON_BrepEdge` runs:**
+   - Where two packed faces share a contiguous straight strip of `k` edges, emit **1** multi-span `ON_BrepEdge` instead of `k` sub-edges to remove seam vertex ticks and trim edge counts further.
+3. **Potential main remesher upgrade — Benchmark `QuadWild-biMDF` CLI (isolated in scratch first!):**
+   - Build `cgg-bern/quadwild-bimdf` using VS 2022 BuildTools (`-DQUADRETOPOLOGY_WITH_GUROBI=OFF -DSATSUMA_ENABLE_BLOSSOM5=0`) — note recursive submodule cloning includes `libs/eigen`, which can take several minutes. Use shallow clones or local Eigen if slow.
+   - Run on `qw_bench/ring_out.obj` (try clean `alpha` / `remesh_edge_length` / optional `.sharp` groove alignment hints) and compare against `pyQuadriFlow`: EV count (`956 → ?`), macro-patch count (`9,146 → ?`), all 28 `Gem 03` groove depths, `s1`/`s2`/`s3`/`s7` dents, and runtime.
+   - *If* `QuadWild-biMDF` wins, evaluate **macro-patch `ON_NurbsSurface` packing** directly from its patch layout (potential biggest drop in Rhino seams).
+4. **Potential Phase-2 continuity / surface-fairness upgrades:**
+   - EV 1-ring elevation to **`(4,4)` or `(5,5)` exact `G¹` patches** (Peters / Loop-Schaefer-style, leveraging `brep3dm.py`'s existing per-face `orders` support + exact degree-elevated shared `c3` edges).
+   - Localized 1× Catmull-Clark refinement around narrow `0.15 mm` castle grooves / shoulder steps if uniform quad density stays too coarse.
+5. **Potential Rhino 7/8 dual-export:**
+   - Optional `ON_SubD` export alongside default `ON_Brep` via a tiny MIT-licensed C++ `openNURBS` CLI (`ON_SubD::CreateFromMesh`) — only worth building if a C++ toolchain is already introduced for `QuadWild-biMDF`.
+6. **Potential commercial alternative (if client approves `~\$0.10`/vCPU-hr):**
+   - **`Rhino.Compute`** (`ShrinkWrap → QuadRemesh → ToSubD → ToNURBS` + native `.3dm` I/O), which would replace `mesh_to_nurbs.py`, `brep3dm.py`, remesher licensing, and custom `G¹` math.
+7. **Potential attached sprue/tag cleanup (blocked on screenshot):**
+   - Ask the CAD reviewer for the exact screenshot circling the 3 protruding sprues/tags (and confirm whether the inner-shank square peg / `12` tag is junk or design intent). Consider flag-and-confirm rather than blind auto-deletion.
+
+### 7.5 Deferred Minor Items (Do After Seam Density)
+- Prong rounding / heights tweaks, fresh end-to-end `DR100180SB` run checking `3bdd03b`'s `gauss_mm=0.018` + `n_max <= 0.15` edits, browser `Ctrl+F5` check of Identify Parts fix, full `pytest -v` (77 tests), pinning `numpy < 2.6`.
+- `app/compare.py` wired to `Mesh → NURBS` (reusing `lay_flat_xform`), binary progressive preview instead of `~8–10 MB` base64 JSON, SQLite job store + single heavy worker, Linux Docker smoke test for `ctypes_QuadriFlow.so`, other ring styles (solitaires, eternity bands, bezels, knife-edges, channel baguettes, engravings, inch/cm, Save Small), manufacturing checks (finger bore circularity, min wall thickness, post-NURBS gem seat check, alloy-density weight).
 
 ---
 
@@ -186,9 +317,12 @@ Overall the jewel looks **visually acceptable** now with only minor improvements
 - `Tests_all/Latest_1/` (3 PNGs), `Latest_2/` (6 PNGs), `Latest_3/` (10 PNGs), `Latest_4/` (2 PNGs), `Latest_5/` (3 PNGs; `235420.png` = approved `Mesh (Smooth)`).
 - `Tests_all/Meshtonurb1/` (12 PNGs) — `v1 (28k)` defects (twisted strut, ripples, uneven castle ridges).
 - `Tests_all/Meshtonurb2/` (18 PNGs: `s1`–`s9` / `sm1`–`sm9`) — `tmpwi668sbs` paired comparisons that drove `3acc41f`.
-- `Tests_all/Meshtonurb3/` (14 PNGs: `s1`–`s7` / `sm1`–`sm7`) — `tmp_o3ofje5` red-circled paired comparisons analyzed & fixed in this commit.
+- `Tests_all/Meshtonurb3/` (14 PNGs: `s1`–`s7` / `sm1`–`sm7`) — `tmp_o3ofje5` red-circled paired comparisons fixed in `3bdd03b`.
 
 ### Local Diagnostic Files (Outside Repo, Read-Only Reference)
-- Conversation `c0f101a3-e9bd-435d-9f92-24ee274ac93e` scratch dir (`C:\Users\Aangir Doshi\.gemini\antigravity\brain\c0f101a3-e9bd-435d-9f92-24ee274ac93e\scratch\`): `diag2/qf_vf_px40_g40.npz`, `diag2/mesh_orig.ply`, `diag2/out_v4_mesh.ply`, `diag2/qf_m36_prot_60k.npz`, `verify_final/final_verified_cmp.png`, `diag2/old_vs_curr_cmp.png`, `diag2/after_e2e_cmp.png`.
+- Conversation `c0f101a3-e9bd-435d-9f92-24ee274ac93e` scratch dir (`C:\Users\Aangir Doshi\.gemini\antigravity\brain\c0f101a3-e9bd-435d-9f92-24ee274ac93e\scratch\`):
+  - `diag2/qf_vf_px40_g40.npz`, `diag2/mesh_orig.ply`, `diag2/out_v4_mesh.ply`, `diag2/qf_m36_prot_60k.npz`, `verify_final/final_verified_cmp.png`, `diag2/old_vs_curr_cmp.png`, `diag2/after_e2e_cmp.png`.
+  - `qw_bench/ring_out.obj` (`360k`-tri clean outward mesh exported from `tmp_o3ofje5/out.3dm`), `qw_bench/b_pack16.3dm` (`43.35 MB`, `9,280` faces), `qw_bench/b_pack128.3dm` (`21.99 MB`, `4,999` faces) + `_r5/_r6/_r7/_r8.3dm`.
+  - *(Incomplete cancelled clone `quadwild-bimdf/` may exist in scratch — safe to delete or replace.)*
 - Prior conversation `403e2cb7-36de-4ec8-9241-3652b8d92658` scratch dir: `renders_v4/out_v4.3dm`, `diag_m2n1/out_v4_60k_v2.3dm` (`46.78 MB`).
 - Live `%TEMP%` run folders: `tmp_o3ofje5` (`Meshtonurb3`), `tmpwi668sbs` (`Meshtonurb2`).

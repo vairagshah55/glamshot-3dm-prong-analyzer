@@ -16,7 +16,7 @@ from . import parser
 from .compare import compare
 from .logging_setup import configure_logging
 from .pipeline import process
-from .preview import preview, from_parts
+from .preview import _b64, preview, from_parts
 from .rhino_version import SUPPORTED as RHINO_VERSIONS, resave
 
 log = configure_logging()
@@ -26,6 +26,7 @@ _M2N_STATE: dict[str, dict] = {}
 _JOBS_LOCK = threading.Lock()
 _ACTIVE_REFS: dict[str, int] = {}
 CURRENT_RHINO = 7                                # what the pipeline writes; other versions are converted afterwards
+DEFAULT_RHINO = 5              # what users get unless they choose otherwise: opens in every Rhino from 5 on
 
 
 def _check_rhino_version(v: int):
@@ -227,7 +228,7 @@ def api_process(file: UploadFile = File(...), prong_height_mm: float = Form(...)
                 nurbs: bool = Form(False), blend: bool = Form(False),
                 clean_bores: bool | None = Form(None), trim_retainers: bool | None = Form(None),
                 soften_edges: bool | None = Form(None), smooth_metal: bool | None = Form(None),
-                smooth_sigma_mm: float = Form(0.078), smooth_voxel_mm: float = Form(0.036), rhino_version: int = Form(CURRENT_RHINO)):
+                smooth_sigma_mm: float = Form(0.078), smooth_voxel_mm: float = Form(0.036), rhino_version: int = Form(DEFAULT_RHINO)):
     _validate(prong_height_mm, tip_roundness, mode, finish, quality)
     _check_voxel(smooth_voxel_mm)
     _check_sigma(smooth_sigma_mm)
@@ -394,7 +395,7 @@ def api_download_step(job: str):
     return FileResponse(path, filename="trimmed.step", media_type="application/step")
 
 
-def _run_m2n_job(job: str, tmp: str, target_quads: int):
+def _run_m2n_job(job: str, tmp: str, target_quads: int, layout: str = "faces", subd: bool = False):
     from . import mesh_to_nurbs as m2n
     src = os.path.join(tmp, "out.3dm")
     dst = os.path.join(tmp, "out_mesh_nurbs.3dm")
@@ -417,7 +418,8 @@ def _run_m2n_job(job: str, tmp: str, target_quads: int):
         log.info("[api/mesh-to-nurbs:%s] start target_quads=%d rhino=%d unrotate=%s", job[:8], target_quads, rver, lf_xform is not None)
         stats = m2n.convert_3dm(src, dst, total_quads=target_quads, pack_faces=True,
                                 rhino_version=rver, preview_cache_path=pv_cache, metal_ids=metal_ids,
-                                lay_flat_xform=lf_xform)
+                                lay_flat_xform=lf_xform, layout=layout,
+                                subd_path=os.path.join(tmp, "out_mesh_subd.3dm") if subd and rver >= 7 else None)
         with _JOBS_LOCK:
             if job in _JOBS:
                 _M2N_STATE[job] = {"status": "done", "stats": stats}
@@ -430,8 +432,11 @@ def _run_m2n_job(job: str, tmp: str, target_quads: int):
 
 
 @app.post("/api/mesh-to-nurbs/{job}")
-def api_start_mesh_to_nurbs(job: str, target_quads: int = Form(60000)):
-    """Start open-source QuadriFlow -> SubD -> bicubic NURBS conversion asynchronously on a finished Mesh job."""
+def api_start_mesh_to_nurbs(job: str, target_quads: int = Form(60000), layout: str = Form("faces"), subd: bool = Form(False)):
+    """Start the mesh -> NURBS conversion on a finished job. layout: "faces" (few large faces) or "quads" (quad grid);
+    subd also writes one SubD object (Rhino 7+ files only, slow)."""
+    if layout not in ("faces", "quads"):
+        raise HTTPException(422, "layout must be 'faces' or 'quads'")
     tq = max(4000, min(90000, int(target_quads)))
     with _JOBS_LOCK:
         tmp = _JOBS.get(job)
@@ -441,7 +446,7 @@ def api_start_mesh_to_nurbs(job: str, target_quads: int = Form(60000)):
         if cur and cur.get("status") in ("running", "done"):
             return {"job": job, **cur}
         _M2N_STATE[job] = {"status": "running", "target_quads": tq}
-    t = threading.Thread(target=_run_m2n_job, args=(job, tmp, tq), daemon=True)
+    t = threading.Thread(target=_run_m2n_job, args=(job, tmp, tq, layout, subd), daemon=True)
     t.start()
     return {"job": job, "status": "running", "target_quads": tq}
 
@@ -473,6 +478,7 @@ def api_preview_mesh_nurbs(job: str):
         _, parts, _ = parser.load(src)
         with np.load(pv_cache) as d:
             m_nurbs = trimesh.Trimesh(d["v"].astype(np.float64), d["f"].astype(np.int64), process=False)
+            seams = d["s"].astype(np.float64).reshape(-1, 3)
         metal_ids = _load_metal_ids(tmp)
         metal = [p for p in parts if p.mesh is not None and len(p.mesh.faces) and (
             str(p.obj_id) in metal_ids if metal_ids is not None else p.kind in ("PRONG", "STATIC")
@@ -482,22 +488,38 @@ def api_preview_mesh_nurbs(job: str):
         keep = max(metal, key=lambda p: float(p.mesh.area)).index
         repl = {keep: m_nurbs}
         keep_parts = [p for p in parts if p.kind == "GEM" or p.index == keep]
-        repl = _untransform_parts(keep_parts, _load_inv_lay_flat(tmp), repl)
-        return from_parts(keep_parts, repl)
+        inv = _load_inv_lay_flat(tmp)
+        repl = _untransform_parts(keep_parts, inv, repl)
+        out = from_parts(keep_parts, repl)
+        if inv is not None:
+            seams = trimesh.transform_points(seams, inv)
+        for o in out["objects"]:
+            if o["i"] == keep:
+                o["seams"] = _b64(seams.astype(np.float32))      # the real face boundaries, as Rhino draws them
+        return out
     finally:
         _release_job(job)
 
 
+@app.get("/api/download-mesh-subd/{job}")
+def api_download_mesh_subd(job: str):
+    return _m2n_download(job, "out_mesh_subd.3dm", "trimmed_subd")
+
+
 @app.get("/api/download-mesh-nurbs/{job}")
 def api_download_mesh_nurbs(job: str):
+    return _m2n_download(job, "out_mesh_nurbs.3dm", "trimmed_mesh_to_nurbs")
+
+
+def _m2n_download(job: str, stored: str, name: str):
     tmp = _acquire_job(job)
     try:
         with _JOBS_LOCK:
             st = _M2N_STATE.get(job, {}).get("status")
-        path = os.path.join(tmp, "out_mesh_nurbs.3dm")
+        path = os.path.join(tmp, stored)
         if st != "done" or not os.path.exists(path):
-            raise HTTPException(404, "unknown or expired job, or Mesh-to-NURBS file not ready")
-        return FileResponse(path, filename=f"trimmed_mesh_to_nurbs{_suffix(tmp)}.3dm",
+            raise HTTPException(404, "unknown or expired job, or the file is not ready")
+        return FileResponse(path, filename=f"{name}{_suffix(tmp)}.3dm",
                             media_type="application/octet-stream",
                             background=BackgroundTask(_release_job, job))
     except Exception:
@@ -516,7 +538,7 @@ def process_3dm(file: UploadFile = File(...), prong_height_mm: float = Form(...)
                 nurbs: bool = Form(False), blend: bool = Form(False),
                 clean_bores: bool | None = Form(None), trim_retainers: bool | None = Form(None),
                 soften_edges: bool | None = Form(None), smooth_metal: bool | None = Form(None),
-                smooth_sigma_mm: float = Form(0.078), smooth_voxel_mm: float = Form(0.036), rhino_version: int = Form(CURRENT_RHINO)):
+                smooth_sigma_mm: float = Form(0.078), smooth_voxel_mm: float = Form(0.036), rhino_version: int = Form(DEFAULT_RHINO)):
     """Plain API: upload .3dm, get the trimmed .3dm back (nurbs=true returns editable NURBS polysurfaces)."""
     _validate(prong_height_mm, tip_roundness, mode, finish, quality)
     _check_voxel(smooth_voxel_mm)

@@ -149,7 +149,7 @@ def test_process_3dm_supports_nurbs_flag(tmp_path):
         r = TestClient(app).post("/process-3dm", files={"file": ("in.3dm", fh)},
                                  data={"prong_height_mm": "0.35", "nurbs": "true"})
     assert r.status_code == 200, r.text
-    assert 'trimmed_nurbs.3dm' in r.headers.get("content-disposition", "")
+    assert 'trimmed_nurbs_rhino5.3dm' in r.headers.get("content-disposition", "")
     out = tmp_path / "out.3dm"
     out.write_bytes(r.content)
     f = rhino3dm.File3dm.Read(str(out))

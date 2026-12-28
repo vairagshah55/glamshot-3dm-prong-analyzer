@@ -45,7 +45,7 @@ def test_plain_api_saves_in_the_chosen_version(tmp_path, version):
     assert _version(out) == version
 
 
-def test_api_default_is_rhino_7_and_rejects_other_versions(tmp_path):
+def test_api_default_is_rhino_5_and_rejects_other_versions(tmp_path):
     src = str(tmp_path / "in.3dm")
     build_file(src)
     client = TestClient(app)
@@ -53,7 +53,7 @@ def test_api_default_is_rhino_7_and_rejects_other_versions(tmp_path):
         r = client.post("/process-3dm", files={"file": ("in.3dm", f)}, data={"prong_height_mm": "0.35"})
     out = tmp_path / "out.3dm"
     out.write_bytes(r.content)
-    assert r.status_code == 200 and _version(out) == 7
+    assert r.status_code == 200 and _version(out) == 5
     with open(src, "rb") as f:
         r = client.post("/process-3dm", files={"file": ("in.3dm", f)}, data={"prong_height_mm": "0.35", "rhino_version": "4"})
     assert r.status_code == 422

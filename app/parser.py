@@ -89,10 +89,24 @@ def _extract_cached_brep_mesh(geom, scale) -> tuple[trimesh.Trimesh | None, int,
     return None, len(parts), n_faces
 
 
+def _subd_mesh(geom, scale) -> trimesh.Trimesh | None:
+    """A SubD stores only its control cage; one subdivision step brings the cage to within microns of the smooth shape
+    on a dense model, more steps are used on a coarse one."""
+    sd = geom.Duplicate()
+    steps = 1 if sd.FaceCount > 20000 else 2 if sd.FaceCount > 4000 else 3
+    if not sd.Subdivide(steps):
+        log.warning("[parser] SubD could not be subdivided; showing its control cage")
+        sd = geom
+    cage = rhino3dm.Mesh.CreateFromSubDControlNet(sd, False)
+    return _rh_mesh_to_trimesh(cage, scale) if cage is not None else None
+
+
 def geometry_to_mesh(geom, scale) -> tuple[trimesh.Trimesh | None, bool]:
     """Return (mesh in mm, native_mesh_flag). Uses cached render meshes for Breps/Extrusions."""
     if isinstance(geom, rhino3dm.Mesh):
         return _rh_mesh_to_trimesh(geom, scale), True
+    if isinstance(geom, rhino3dm.SubD):
+        return _subd_mesh(geom, scale), True
     if isinstance(geom, rhino3dm.Extrusion):
         geom = geom.ToBrep(True)
     if isinstance(geom, rhino3dm.Brep):

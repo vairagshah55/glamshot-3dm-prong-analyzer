@@ -13,11 +13,12 @@ import tempfile
 import time
 import numpy as np
 import rhino3dm
+from scipy.optimize import least_squares
 import trimesh
 import vtk
 from vtk.util import numpy_support as vn
 
-from . import brep3dm, surface_polish as sp
+from . import brep3dm, quad_layout as ql, surface_polish as sp
 from .logging_setup import get_logger
 
 log = get_logger()
@@ -453,6 +454,43 @@ def _quad_vnormals(X: np.ndarray, qf: np.ndarray) -> np.ndarray:
     return vn_arr
 
 
+def _repair_folded_quads(V: np.ndarray, qf: np.ndarray, bad: np.ndarray) -> None:
+    """Open the few quads that neighbourhood smoothing leaves folded or arrow-shaped (in place): a small least-squares
+    solve moves the corners of the bad quad together until every corner around them turns the right way, held close to
+    where they were. If that is not enough the direct neighbours may move too. A solve that does not leave fewer folded
+    quads is thrown away, so the caller's integrity check still sees whatever could not be repaired."""
+    for f in bad:
+        for grow, hold in ((0, 0.3), (0, 0.1), (1, 0.3), (1, 0.1)):
+            free = qf[f] if not grow else np.unique(qf[np.isin(qf, qf[f]).any(1)])
+            ids, loc = np.unique(qf[np.isin(qf, free).any(1)], return_inverse=True)
+            loc = loc.reshape(-1, 4)
+            mov = np.isin(ids, free)
+            X0 = V[ids].copy()
+            X = X0.copy()
+            folded = int((_quad_flatness(X, loc) < 0.0).sum())
+            if not folded:
+                break
+            size = max(float(np.linalg.norm(np.roll(X[loc], -1, axis=1) - X[loc], axis=2).mean()), 1e-9)
+            for _ in range(6):
+                N = _quad_vnormals(X, loc)
+
+                def residual(x):
+                    Y = X0.copy()
+                    Y[mov] = x.reshape(-1, 3)
+                    e = np.roll(Y[loc], -1, axis=1) - Y[loc]
+                    e /= np.maximum(np.linalg.norm(e, axis=2, keepdims=True), 1e-9)
+                    sine = (np.cross(np.roll(e, 1, axis=1), e) * N[loc]).sum(2)      # of each corner; < 0 = reflex
+                    return np.concatenate([3.0 * np.maximum(0.35 - sine, 0.0).ravel(),
+                                           (hold / size * (Y - X0)[mov]).ravel()])
+
+                X[mov] = least_squares(residual, X[mov].ravel(), max_nfev=15).x.reshape(-1, 3)
+                if (_quad_flatness(X, loc) > 0.05).all():
+                    break
+            if (_quad_flatness(X, loc) < 0.0).sum() < folded:
+                V[ids] = X
+                break
+
+
 def _shrinkwrap_limit(V: np.ndarray, qf: np.ndarray, v_rings, v_opp, val: np.ndarray,
                       ref_mesh: trimesh.Trimesh, iters: int = 6, max_step_mm: float = 0.05) -> tuple[np.ndarray, dict]:
     """Untangling + fairness-regularized normal-only inverse-limit shrinkwrap:
@@ -576,9 +614,9 @@ def _shrinkwrap_limit(V: np.ndarray, qf: np.ndarray, v_rings, v_opp, val: np.nda
         Vc = Vc + delta
 
     # Phase 4: Final local untangle until zero folded/bowtie quads remain (damped 1-ring relax + outward-oriented planarization)
-    for it_u in range(120):
+    for it_u in range(60):
         df = _quad_flatness(Vc, qf)
-        bad_f = np.where(df < (0.05 if it_u < 60 else 0.0))[0]
+        bad_f = np.where(df < 0.05)[0]
         if not len(bad_f):
             break
         bad_v = np.zeros(nv, bool)
@@ -618,6 +656,11 @@ def _shrinkwrap_limit(V: np.ndarray, qf: np.ndarray, v_rings, v_opp, val: np.nda
                     ])
                     Vc[ids] = 0.65 * P_flat + 0.35 * target
 
+    left = np.where(_quad_flatness(Vc, qf) < 0.0)[0]
+    if len(left):
+        _repair_folded_quads(Vc, qf, left)
+        log.info("[mesh-to-nurbs] repaired %d folded quad(s) that smoothing could not open, %d left",
+                 len(left), int((_quad_flatness(Vc, qf) < 0.0).sum()))
     n_flip = int((_quad_flatness(Vc, qf) < 0.0).sum())
     return Vc, {"loc": loc, "closest": closest, "cid": cid, "sid": sid, "d2": d2, "flipped_quads": n_flip}
 
@@ -638,432 +681,76 @@ def _count_inverted_patches(patches: np.ndarray, steps: int = 5) -> int:
     return int(((nrm_u * fn_avg[:, None, None, :]).sum(-1) < 0.0).any(axis=(1, 2)).sum())
 
 
-def _evaluate_patches(V: np.ndarray, qf: np.ndarray, he: dict, v_rings, v_opp, val: np.ndarray):
-    """Build watertight 4x4 bicubic Bezier control nets for every quad face (exact C2 uniform B-spline
-    on regular quads, bit-exact shared cubic boundaries & exact limit tangent plane at all vertices)."""
+def _evaluate_patches(V: np.ndarray, q: ql.QuadMesh, v_rings, v_opp, val: np.ndarray):
+    """Watertight 4x4 bicubic Bezier control nets for every quad face (exact C2 uniform B-spline on regular quads,
+    exact limit position and tangent plane at every vertex, normals matched across the remaining seams)."""
     V_lim = _limit_positions(V, v_rings, v_opp, val)
-    edge_cp = {}
-    for (a, b), (fi, k) in he.items():
-        if val[a] == 4 and val[b] == 4:
-            qL = qf[fi]
-            p0, p1, p2, p3 = V[a], V[b], V[qL[(k + 2) % 4]], V[qL[(k + 3) % 4]]
-            tfi, tk = he[(b, a)]
-            qR = qf[tfi]
-            q2, q3 = V[qR[(tk + 3) % 4]], V[qR[(tk + 2) % 4]]
-            edge_cp[(a, b)] = (8 * p0 + 4 * p1 + 2 * p3 + p2 + 2 * q3 + q2) / 18.0
-        else:
-            ring, opps = v_rings[a], v_opp[a]
-            na = int(val[a])
-            j0 = ring.index(b)
-            w_e, w_c = _cc_tangent_weights(na)
-            tvec = np.zeros(3)
-            for j in range(na):
-                tvec += w_e[j] * V[ring[(j0 + j) % na]] + w_c[j] * V[opps[(j0 + j) % na]]
-            edge_cp[(a, b)] = V_lim[a] + tvec
-
-    nf = len(qf)
-    patches = np.zeros((nf, 4, 4, 3), np.float64)
-    for fi, q in enumerate(qf):
-        a, b, c, d = (int(q[0]), int(q[1]), int(q[2]), int(q[3]))
-        B = patches[fi]
-        B[0, 0], B[3, 0], B[3, 3], B[0, 3] = V_lim[a], V_lim[b], V_lim[c], V_lim[d]
-        B[1, 0], B[2, 0] = edge_cp[(a, b)], edge_cp[(b, a)]
-        B[3, 1], B[3, 2] = edge_cp[(b, c)], edge_cp[(c, b)]
-        B[2, 3], B[1, 3] = edge_cp[(c, d)], edge_cp[(d, c)]
-        B[0, 2], B[0, 1] = edge_cp[(d, a)], edge_cp[(a, d)]
-        B[1, 1] = (4 * V[a] + 2 * V[b] + V[c] + 2 * V[d]) / 9.0
-        B[2, 1] = (2 * V[a] + 4 * V[b] + 2 * V[c] + V[d]) / 9.0
-        B[2, 2] = (V[a] + 2 * V[b] + 4 * V[c] + 2 * V[d]) / 9.0
-        B[1, 2] = (2 * V[a] + V[b] + 2 * V[c] + 4 * V[d]) / 9.0
-    _smooth_extraordinary_twists(patches, qf, he, val, iters=6)
+    patches = ql.bezier_patches(q, V, V_lim, _cc_tangent_weights)
+    ql.fair_corner_twists(q, patches)
     return V_lim, patches
 
 
-def _smooth_extraordinary_twists(patches: np.ndarray, qf: np.ndarray, he: dict, val: np.ndarray, iters: int = 6):
-    """Align interior twist CVs of faces touching extraordinary vertices (val != 4) into the shared
-    cross-boundary tangent plane across every spoke edge, reducing G1 normal jumps cleanly while keeping
-    all C0 boundary curves bit-exact and leaving every regular C2 packed face untouched."""
-    is_reg = np.array([all(val[int(v)] == 4 for v in q) for q in qf], bool)
+# ------------------------------------------------------------------ Patch layout -> closed openNURBS Brep
+def _build_closed_brep(V_lim: np.ndarray, q: ql.QuadMesh, patches: np.ndarray,
+                       grids: list[np.ndarray] | None = None) -> tuple[rhino3dm.Brep, dict]:
+    """Closed solid Brep with one bicubic face per patch grid and one edge per seam run between patch corners.
+    Without `grids` every quad becomes its own face (the plain fallback)."""
+    if grids is None:
+        grids = [np.array([[4 * f]]) for f in range(len(q.F))]
+    is_corner = np.zeros(q.nv, bool)
+    for g in grids:
+        is_corner[[q.a[side[0]] for side in ql.grid_sides(g)]] = True
+    vid = np.full(q.nv, -1)
+    vid[is_corner] = np.arange(int(is_corner.sum()))
+    verts = [[V_lim[v].tolist(), [], 1e-6] for v in np.where(is_corner)[0]]
 
-    def _edge_slots(k: int):
-        if k == 0:
-            return (1, 0), (2, 0), (1, 1), (2, 1)
-        if k == 1:
-            return (3, 1), (3, 2), (2, 1), (2, 2)
-        if k == 2:
-            return (2, 3), (1, 3), (2, 2), (1, 2)
-        return (0, 2), (0, 1), (1, 2), (1, 1)
-
-    def _edge_normal(B: np.ndarray, k: int, t: float):
-        if k == 0:
-            c, r = B[:, 0, :], B[:, 1, :]
-        elif k == 1:
-            c, r = B[3, :, :], B[2, :, :]
-        elif k == 2:
-            c, r = B[::-1, 3, :], B[::-1, 2, :]
-        else:
-            c, r = B[0, ::-1, :], B[1, ::-1, :]
-        b3 = np.array([(1 - t) ** 3, 3 * t * (1 - t) ** 2, 3 * t ** 2 * (1 - t), t ** 3])
-        db = np.array([-3 * (1 - t) ** 2, 3 * (1 - t) * (1 - 3 * t), 3 * t * (2 - 3 * t), 3 * t ** 2])
-        n = np.cross(db @ c, 3.0 * (b3 @ (r - c)))
-        nl = float(np.linalg.norm(n))
-        return n / nl if nl > 1e-12 else None
-
-    ex_edges = [
-        (fiL, kL, *he[(b, a)])
-        for (a, b), (fiL, kL) in he.items()
-        if a < b and (val[a] != 4 or val[b] != 4)
-    ]
-    if not ex_edges:
-        return
-
-    for _ in range(iters):
-        acc: dict[tuple, np.ndarray] = {}
-        cnt: dict[tuple, int] = {}
-        for fiL, kL, fiR, kR in ex_edges:
-            if is_reg[fiL] and is_reg[fiR]:
-                continue
-            b1L, b2L, t1L, t2L = _edge_slots(kL)
-            b1R, b2R, t1R, t2R = _edge_slots(kR)
-            for t_u, (biL, tiL, biR, tiR) in (
-                (1.0 / 3.0, (b1L, t1L, b2R, t2R)),
-                (2.0 / 3.0, (b2L, t2L, b1R, t1R)),
-            ):
-                nL = _edge_normal(patches[fiL], kL, t_u)
-                nR = _edge_normal(patches[fiR], kR, 1.0 - t_u)
-                if nL is None or nR is None:
-                    continue
-                n_avg = nL + nR
-                nl = float(np.linalg.norm(n_avg))
-                if nl < 1e-12:
-                    continue
-                n_avg /= nl
-                for fi, bi, ti in ((fiL, biL, tiL), (fiR, biR, tiR)):
-                    if is_reg[fi]:
-                        continue
-                    v_off = patches[fi][ti] - patches[fi][bi]
-                    key = (fi, ti)
-                    acc[key] = acc.get(key, np.zeros(3)) - 0.65 * float(v_off @ n_avg) * n_avg
-                    cnt[key] = cnt.get(key, 0) + 1
-        if not acc:
-            break
-        for (fi, ti), dv in acc.items():
-            cand = patches[fi][ti] + dv / cnt[(fi, ti)]
-            old = patches[fi][ti].copy()
-            patches[fi][ti] = cand
-            # Reject twist move if it flips any local Jacobian corner normal against the patch's mean normal
-            du0 = patches[fi][1:, :, :] - patches[fi][:-1, :, :]
-            dv0 = patches[fi][:, 1:, :] - patches[fi][:, :-1, :]
-            n_loc = np.cross(du0[:, :-1, :], dv0[:-1, :, :])
-            n_ref = n_loc.mean(axis=(0, 1))
-            if np.linalg.norm(n_ref) > 1e-12 and np.any((n_loc @ n_ref) < 0.0):
-                patches[fi][ti] = old
-
-
-# ------------------------------------------------------------------ Exact C2 regular-strip packing (multi-span NURBS)
-_CLAMP_MAT_CACHE: dict[int, tuple[np.ndarray, np.ndarray]] = {}
-
-
-def _uniform_clamp_matrix(M: int) -> tuple[np.ndarray, np.ndarray]:
-    """(matrix A of shape (M+3, M+3), clamped knot vector of len M+7) mapping uniform cubic B-spline
-    control points [p_{-1}, p_0, ..., p_M, p_{M+1}] to exact clamped C2 B-spline control points on [0, M]."""
-    if M in _CLAMP_MAT_CACHE:
-        return _CLAMP_MAT_CACHE[M]
-    p = 3
-    n_orig = M + 3
-    # Full open uniform knot vector of length n_orig + p + 1 = M + 7; active domain is [knots[3], knots[n_orig]] = [0, M].
-    knots = [float(x) for x in range(-3, M + 4)]
-    Q = np.eye(n_orig, dtype=np.float64)
-
-    def _insert(u_val: float, k: int):
-        nonlocal knots, Q
-        n_cur = Q.shape[0]
-        new_Q = np.zeros((n_cur + 1, n_orig), np.float64)
-        for i in range(n_cur + 1):
-            if i <= k - p:
-                new_Q[i] = Q[i]
-            elif i >= k + 1:
-                new_Q[i] = Q[i - 1]
-            else:
-                denom = knots[i + p] - knots[i]
-                alpha = (u_val - knots[i]) / denom if denom > 0 else 0.0
-                new_Q[i] = alpha * Q[i] + (1.0 - alpha) * Q[i - 1]
-        knots.insert(k + 1, u_val)
-        Q = new_Q
-
-    # Clamp left endpoint 0.0 (insert into span [knots[k], knots[k+1]) with knots[k] <= 0 < knots[k+1])
-    while knots.count(0.0) < p + 1:
-        k_l = next(i for i in range(len(knots) - 1) if knots[i] <= 0.0 < knots[i + 1])
-        _insert(0.0, k_l)
-    # Clamp right endpoint M (insert into left-adjacent span [knots[k], knots[k+1]) with knots[k] < M <= knots[k+1])
-    m_val = float(M)
-    while knots.count(m_val) < p + 1:
-        k_r = next(i for i in range(len(knots) - 1) if knots[i] < m_val <= knots[i + 1])
-        _insert(m_val, k_r)
-
-    i0 = knots.index(0.0)
-    k_clamped = np.array(knots[i0:i0 + M + 7], dtype=np.float64)
-    A = Q[i0:i0 + M + 3].copy()
-    _CLAMP_MAT_CACHE[M] = (A, k_clamped)
-    return A, k_clamped
-
-
-def _pack_regular_faces(V: np.ndarray, V_lim: np.ndarray, qf: np.ndarray, he: dict, val: np.ndarray, patches: np.ndarray):
-    """Merge maximal 1D/2D grids of all-valence-4 quads into single exact C2 multi-span uniform cubic
-    ON_NurbsSurface faces (identical geometry to individual patches, dramatically fewer Rhino faces)."""
-    nf = len(qf)
-    is_reg = np.array([all(val[int(v)] == 4 for v in q) for q in qf], bool)
-    used = np.zeros(nf, bool)
-    packed = []
-
-    def _right_neighbor(fi: int, south_k: int):
-        east_k = (south_k + 1) % 4
-        a, b = int(qf[fi, east_k]), int(qf[fi, (east_k + 1) % 4])
-        nfi, n_west_k = he[(b, a)]
-        n_south_k = (n_west_k + 1) % 4
-        return nfi, n_south_k
-
-    def _up_neighbor(fi: int, south_k: int):
-        north_k = (south_k + 2) % 4
-        a, b = int(qf[fi, north_k]), int(qf[fi, (north_k + 1) % 4])
-        nfi, n_south_k = he[(b, a)]
-        return nfi, n_south_k
-
-    def _opp_vertex(va: int, vb: int):
-        """Across directed boundary edge (va -> vb) of inner quad, step into outside face and return opposite vertices."""
-        tfi, tk = he[(vb, va)]
-        q = qf[tfi]
-        return int(q[(tk + 2) % 4]), int(q[(tk + 3) % 4])
-
-    def _diag_corner(v_mid: int, v_a: int, v_b: int) -> int:
-        """Return corner vertex of the outside diagonal quad (v_mid, v_a, v_diag, v_b), or -1 if inconsistent."""
-        if (v_mid, v_a) not in he:
-            return -1
-        tfi, tk = he[(v_mid, v_a)]
-        q = qf[tfi]
-        if int(q[(tk + 3) % 4]) != v_b:
-            return -1
-        return int(q[(tk + 2) % 4])
-
-    # Grow clean 1D/2D rectangles where EVERY quad is regular (all 4 corners valence 4) & unused
-    for fi0 in range(nf):
-        if used[fi0]:
-            continue
-        if not is_reg[fi0]:
-            used[fi0] = True
-            packed.append({"fi": fi0, "single": True})
-            continue
-        # Grow row 0 along +u (up to 16 quads to keep editing localized & prevent wrapping loops)
-        pack_max = 16
-        row0 = [(fi0, 0)]
-        seen_in = {fi0}
-        cur_f, cur_s = fi0, 0
-        for _ in range(pack_max - 1):
-            nf_r, ns_r = _right_neighbor(cur_f, cur_s)
-            if not is_reg[nf_r] or used[nf_r] or nf_r in seen_in:
-                break
-            row0.append((nf_r, ns_r))
-            seen_in.add(nf_r)
-            cur_f, cur_s = nf_r, ns_r
-        M = len(row0)
-        rows = [row0]
-        # Grow upward along +v (up to 16 rows) keeping all shared edges strictly consistent
-        for _ in range(pack_max - 1):
-            nxt_row = []
-            ok = True
-            for ci, (rf, rs) in enumerate(rows[-1]):
-                uf, us = _up_neighbor(rf, rs)
-                if not is_reg[uf] or used[uf] or uf in seen_in:
-                    ok = False
-                    break
-                if ci > 0:
-                    pf, ps = nxt_row[-1]
-                    rn_f, rn_s = _right_neighbor(pf, ps)
-                    if rn_f != uf or rn_s != us:
-                        ok = False
-                        break
-                nxt_row.append((uf, us))
-                seen_in.add(uf)
-            if not ok:
-                for uf, _ in nxt_row:
-                    seen_in.discard(uf)
-                break
-            rows.append(nxt_row)
-        N = len(rows)
-        if M == 1 and N == 1:
-            used[fi0] = True
-            packed.append({"fi": fi0, "single": True})
-            continue
-
-        # Gather exact (M+3, N+3) raw uniform B-spline control vertex indices!
-        vg = np.full((M + 3, N + 3), -1, np.int64)
-        for i in range(M):
-            for j in range(N):
-                ff, ss = rows[j][i]
-                vg[i + 1, j + 1] = int(qf[ff, ss])
-                vg[i + 2, j + 1] = int(qf[ff, (ss + 1) % 4])
-                vg[i + 2, j + 2] = int(qf[ff, (ss + 2) % 4])
-                vg[i + 1, j + 2] = int(qf[ff, (ss + 3) % 4])
-        # Fill 1-ring halo outside all 4 sides using exact valence-4 topology
-        for i in range(M):
-            ff, ss = rows[0][i]
-            vg[i + 1, 0], vg[i + 2, 0] = _opp_vertex(int(qf[ff, ss]), int(qf[ff, (ss + 1) % 4]))
-            ff_t, ss_t = rows[N - 1][i]
-            vg[i + 2, N + 2], vg[i + 1, N + 2] = _opp_vertex(int(qf[ff_t, (ss_t + 2) % 4]), int(qf[ff_t, (ss_t + 3) % 4]))
-        for j in range(N):
-            ff, ss = rows[j][0]
-            vg[0, j + 2], vg[0, j + 1] = _opp_vertex(int(qf[ff, (ss + 3) % 4]), int(qf[ff, ss]))
-            ff_r, ss_r = rows[j][M - 1]
-            vg[M + 2, j + 1], vg[M + 2, j + 2] = _opp_vertex(int(qf[ff_r, (ss_r + 1) % 4]), int(qf[ff_r, (ss_r + 2) % 4]))
-        # 4 outer diagonal corners
-        vg[0, 0] = _diag_corner(int(vg[1, 1]), int(vg[0, 1]), int(vg[1, 0]))
-        vg[M + 2, 0] = _diag_corner(int(vg[M + 1, 1]), int(vg[M + 1, 0]), int(vg[M + 2, 1]))
-        vg[M + 2, N + 2] = _diag_corner(int(vg[M + 1, N + 1]), int(vg[M + 2, N + 1]), int(vg[M + 1, N + 2]))
-        vg[0, N + 2] = _diag_corner(int(vg[1, N + 1]), int(vg[1, N + 2]), int(vg[0, N + 1]))
-        if (vg < 0).any():
-            used[fi0] = True
-            packed.append({"fi": fi0, "single": True})
-            continue
-
-        # Convert (M+3, N+3) uniform CVs to exact clamped C2 B-spline CVs
-        Am, ku = _uniform_clamp_matrix(M)
-        An, kv = _uniform_clamp_matrix(N)
-        cv = np.einsum("ai,ijk,bj->abk", Am, V[vg], An)
-        s_edges = [(int(vg[i + 1, 1]), int(vg[i + 2, 1])) for i in range(M)]
-        e_edges = [(int(vg[M + 1, j + 1]), int(vg[M + 1, j + 2])) for j in range(N)]
-        n_edges = [(int(vg[i + 2, N + 1]), int(vg[i + 1, N + 1])) for i in range(M - 1, -1, -1)]
-        w_edges = [(int(vg[1, j + 2]), int(vg[1, j + 1])) for j in range(N - 1, -1, -1)]
-        # Reject if any boundary edge repeats (prevents self-touching loop on thin rings/tubes)
-        all_edges = s_edges + e_edges + n_edges + w_edges
-        edge_keys = {(a, b) if a < b else (b, a) for a, b in all_edges}
-        if len(edge_keys) != len(all_edges):
-            used[fi0] = True
-            packed.append({"fi": fi0, "single": True})
-            continue
-        # Reject unless all 4 corners match exact valence-4 limit points to machine precision
-        max_c_err = max(
-            float(np.linalg.norm(cv[0, 0] - V_lim[int(vg[1, 1])])),
-            float(np.linalg.norm(cv[M + 2, 0] - V_lim[int(vg[M + 1, 1])])),
-            float(np.linalg.norm(cv[M + 2, N + 2] - V_lim[int(vg[M + 1, N + 1])])),
-            float(np.linalg.norm(cv[0, N + 2] - V_lim[int(vg[1, N + 1])])),
-        )
-        if max_c_err > 1e-7:
-            used[fi0] = True
-            packed.append({"fi": fi0, "single": True})
-            continue
-        # Mark all MxN quads used and emit packed C2 multi-span face
-        for j in range(N):
-            for i in range(M):
-                used[rows[j][i][0]] = True
-        packed.append({
-            "single": False, "M": M, "N": N, "cv": cv, "ku": ku, "kv": kv,
-            "sides": [
-                (s_edges, 4),  # S
-                (e_edges, 5),  # E
-                (n_edges, 6),  # N
-                (w_edges, 3),  # W
-            ],
-        })
-    return packed
-
-
-def _build_closed_brep(V: np.ndarray, V_lim: np.ndarray, qf: np.ndarray, he: dict, val: np.ndarray,
-                       patches: np.ndarray, pack_faces: bool = True) -> tuple[rhino3dm.Brep, int]:
-    """Assemble closed solid openNURBS Brep with real degree (3, 3) smooth ON_NurbsSurfaces.
-    When `pack_faces=True`, packs regular quad grids into exact C2 multi-span surfaces (fewer Rhino faces!)."""
-    nv = len(V_lim)
-    k4 = np.array([0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0])
-    # Single-quad patch helper: exact watertight C0 edge sharing with multi-span packed faces!
-    # Note: for multi-span packed faces whose boundary touches an unpacked neighbor quad,
-    # openNURBS needs a 1-to-1 trim-edge pairing (1 edge per mesh edge). So we emit a multi-span
-    # surface using the exact multi-span knots AND split its boundary loop into M/N exact sub-trims
-    # parameterized on [i, i+1] / [j, j+1] — STILL 100% single C2 surface face with exact 1-to-1 shared edges!
-    edge_map = {}
-    edges = []
-    c3 = []
-    v_edges = [[] for _ in range(nv)]
-    surfs, trims, loops, faces_out = [], [], [], []
-    c2_recs = []
-    c2_cache = {}
-
-    def _get_c2(p0, p1):
-        key = (round(p0[0], 6), round(p0[1], 6), round(p1[0], 6), round(p1[1], 6))
-        if key not in c2_cache:
-            c2_cache[key] = len(c2_recs)
-            c2_recs.append(brep3dm._curve_record(2, False, 2, np.array([p0, p1], float), np.array([0.0, 0.0, 1.0, 1.0])))
-        return c2_cache[key]
-
-    def _add_shared_edge(a: int, b: int, side_cp4: np.ndarray, fi_out: int, li: int, c2i: int, iso: int):
-        key = (a, b) if a < b else (b, a)
-        rev = a > b
-        if key not in edge_map:
-            ei = len(edges)
-            edge_map[key] = ei
-            cp = side_cp4[::-1] if rev else side_cp4
-            c3.append(brep3dm._curve_record(3, False, 4, cp, k4))
-            edges.append({"c3i": len(c3) - 1, "vi": [key[0], key[1]], "ti": [], "tol": 1e-6, "f": 0.0, "l": 1.0})
-            v_edges[key[0]].append(ei)
-            v_edges[key[1]].append(ei)
-        else:
-            ei = edge_map[key]
-        ti = len(trims)
-        edges[ei]["ti"].append(ti)
-        trims.append({
-            "c2i": c2i, "f": 0.0, "l": 1.0, "ei": ei, "vi": [a, b],
-            "rev": rev, "type": 2, "iso": iso, "li": li, "tol": (1e-6, 1e-6), "face": fi_out,
-        })
-        return ti
-
-    if pack_faces:
-        packed = _pack_regular_faces(V, V_lim, qf, he, val, patches)
-    else:
-        packed = [{"fi": i, "single": True} for i in range(len(qf))]
-
-    # Map every edge (a,b) -> its exact cubic 4-CV Bezier control net from the underlying patches
-    def _quad_side_cp(fi_q: int, local_k: int):
-        B = patches[fi_q]
-        return [B[:, 0, :], B[3, :, :], B[::-1, 3, :], B[0, ::-1, :]][local_k]
-
-    for fi_out, pf in enumerate(packed):
-        li = len(loops)
+    edges, c3, c2, surfs, trims, loops, faces = [], [], [], [], [], [], []
+    edge_of: dict[int, tuple[int, int]] = {}         # smallest quad-edge id in the run -> (Brep edge, its first half-edge)
+    seam_mm, n_cv, drawn = 0.0, 0, []
+    for fi, g in enumerate(grids):
+        M, N = g.shape
+        cv, ku, kv = ql.surface_net(ql.oriented_patches(patches, g))
+        n_cv += cv.shape[0] * cv.shape[1]
+        surfs.append(brep3dm._surface_record(False, (4, 4), cv.shape[:2], cv.reshape(-1, 3), ku, kv))
         tis = []
-        if pf["single"]:
-            fi = pf["fi"]
-            q = qf[fi]
-            B = patches[fi]
-            surfs.append(brep3dm._surface_record(False, (4, 4), (4, 4), B.reshape(16, 3), k4, k4))
-            uv_segs = [
-                ((0.0, 0.0), (1.0, 0.0), 4),
-                ((1.0, 0.0), (1.0, 1.0), 5),
-                ((1.0, 1.0), (0.0, 1.0), 6),
-                ((0.0, 1.0), (0.0, 0.0), 3),
-            ]
-            for k in range(4):
-                a, b = int(q[k]), int(q[(k + 1) % 4])
-                p0, p1, iso = uv_segs[k]
-                tis.append(_add_shared_edge(a, b, _quad_side_cp(fi, k), fi_out, li, _get_c2(p0, p1), iso))
-        else:
-            M, N, cv, ku, kv = pf["M"], pf["N"], pf["cv"], pf["ku"], pf["kv"]
-            surfs.append(brep3dm._surface_record(False, (4, 4), (M + 3, N + 3), cv.reshape(-1, 3), ku, kv))
-            # Split the 4 boundary sides into exact M / N sub-trims referencing the shared 3D edges!
-            for edge_list, iso in pf["sides"]:
-                for seg_i, (a, b) in enumerate(edge_list):
-                    if iso == 4:      # S: u from seg_i -> seg_i+1, v=0
-                        p0, p1 = (float(seg_i), 0.0), (float(seg_i + 1), 0.0)
-                    elif iso == 5:    # E: u=M, v from seg_i -> seg_i+1
-                        p0, p1 = (float(M), float(seg_i)), (float(M), float(seg_i + 1))
-                    elif iso == 6:    # N: u from M-seg_i -> M-seg_i-1, v=N
-                        p0, p1 = (float(M - seg_i), float(N)), (float(M - seg_i - 1), float(N))
-                    else:             # W: u=0, v from N-seg_i -> N-seg_i-1
-                        p0, p1 = (0.0, float(N - seg_i)), (0.0, float(N - seg_i - 1))
-                    fi_q, k_q = he[(a, b)]
-                    tis.append(_add_shared_edge(a, b, _quad_side_cp(fi_q, k_q), fi_out, li, _get_c2(p0, p1), iso))
-        loops.append({"ti": tis, "type": 1, "fi": fi_out})
-        faces_out.append({"li": [li], "si": fi_out, "rev": False})
-
-    verts = [[V_lim[i].tolist(), v_edges[i], 1e-6] for i in range(nv)]
-    brep = brep3dm._assemble_once(verts, edges, c2_recs, c3, surfs, trims, loops, faces_out)
-    return brep, len(packed)
+        for side, iso, at in zip(ql.grid_sides(g), (4, 5, 6, 3), (
+            lambda t: (t, 0.0), lambda t: (float(M), t), lambda t: (M - t, float(N)), lambda t: (0.0, N - t),
+        )):
+            cuts = np.where(is_corner[q.a[side]])[0].tolist() + [len(side)]
+            for i0, i1 in zip(cuts[:-1], cuts[1:]):
+                run = side[i0:i1]
+                va, vb = int(vid[q.a[run[0]]]), int(vid[q.b[run[-1]]])
+                key = int(q.edge[run].min())
+                if key not in edge_of:
+                    ei = len(edges)
+                    edge_of[key] = (ei, int(run[0]))
+                    B = ql.oriented_patches(patches, run[:, None])[:, 0, :, 0]
+                    ecv, ek = ql.curve_net(B)
+                    mid = (B[:, 0] + 3 * B[:, 1] + 3 * B[:, 2] + B[:, 3]) / 8.0
+                    line = np.stack([B[:, 0], mid, mid, B[:, 3]], 1).reshape(-1, 2, 3)
+                    seam_mm += float(np.linalg.norm(line[:, 1] - line[:, 0], axis=-1).sum())
+                    drawn.append(line)
+                    c3.append(brep3dm._curve_record(3, False, 4, ecv, ek))
+                    edges.append({"c3i": ei, "vi": [va, vb], "ti": [], "tol": 1e-6, "f": 0.0, "l": float(i1 - i0)})
+                    verts[va][1].append(ei)
+                    verts[vb][1].append(ei)
+                    rev = False
+                else:
+                    ei, h_first = edge_of[key]
+                    if int(q.twin[run[-1]]) != h_first:
+                        raise ValueError("patch sides disagree about a shared seam")
+                    rev = True
+                ti = len(trims)
+                edges[ei]["ti"].append(ti)
+                tis.append(ti)
+                c2.append(brep3dm._curve_record(2, False, 2, np.array([at(float(i0)), at(float(i1))]), np.array([0.0, 0.0, 1.0, 1.0])))
+                trims.append({"c2i": ti, "f": 0.0, "l": 1.0, "ei": ei, "vi": [va, vb], "rev": rev, "type": 2,
+                              "iso": iso, "li": fi, "tol": (1e-6, 1e-6)})
+        loops.append({"ti": tis, "type": 1, "fi": fi})
+        faces.append({"li": [fi], "si": fi, "rev": False})
+    brep = brep3dm._assemble_once(verts, edges, c2, c3, surfs, trims, loops, faces)
+    return brep, {"faces": len(faces), "edges": len(edges), "seam_mm": seam_mm, "control_points": n_cv,
+                  "seam_lines": np.concatenate(drawn)}
 
 
 def _measure_surface_deviation(patches: np.ndarray, ref_mesh: trimesh.Trimesh, loc, closest, cid, sid, d2,
@@ -1186,10 +873,11 @@ def _eval_patches_mesh(patches: np.ndarray, steps: int = 3) -> trimesh.Trimesh:
     return tm
 
 
-def mesh_to_nurbs_breps(metal_mesh: trimesh.Trimesh, total_quads: int = 60000,
-                        pack_faces: bool = True, return_preview: bool = False):
+def _quad_breps(metal_mesh: trimesh.Trimesh, total_quads: int = 60000,
+                        pack_faces: bool = True, return_preview: bool = False, extras: list | None = None):
     """Convert a closed watertight triangle mesh (single or multiple disconnected shells) into real,
-    closed, solid, valid degree (3, 3) openNURBS Brep polysurface(s)."""
+    closed, solid, valid degree (3, 3) openNURBS Brep polysurface(s). `extras` receives, per component, the fitted
+    quad control net ("V", "qf") and the seam line segments ("seams") for the SubD export and the preview."""
     t0 = time.time()
     parts, shell_manifest = _check_shell_accounting(metal_mesh)
     quad_alloc = _allocate_quads(parts, total_quads)
@@ -1203,6 +891,9 @@ def mesh_to_nurbs_breps(metal_mesh: trimesh.Trimesh, total_quads: int = 60000,
     eval_vols = []
     all_valid = all_solid = True
     fallback_unpacked = 0
+    tot_edges = tot_cv = tot_ev = 0
+    tot_seam_mm = 0.0
+    seam_deg = []
 
     for ci, (comp, tq) in enumerate(zip(parts, quad_alloc)):
         log.info("[mesh-to-nurbs] comp %d/%d: tris=%d area=%.1f target_quads=%d", ci + 1, len(parts), len(comp.faces), comp.area, tq)
@@ -1212,7 +903,8 @@ def mesh_to_nurbs_breps(metal_mesh: trimesh.Trimesh, total_quads: int = 60000,
         V_sw, loc_info = _shrinkwrap_limit(V, qf, v_rings, v_opp, val, comp, iters=6, max_step_mm=0.05)
         n_flip = int(loc_info.get("flipped_quads", 0))
         tot_flipped += n_flip
-        V_lim, patches = _evaluate_patches(V_sw, qf, he, v_rings, v_opp, val)
+        qm = ql.QuadMesh(len(V_sw), qf)
+        V_lim, patches = _evaluate_patches(V_sw, qm, v_rings, v_opp, val)
         n_pinv = _count_inverted_patches(patches)
         tot_patch_inv += n_pinv
         if n_pinv:
@@ -1232,18 +924,35 @@ def mesh_to_nurbs_breps(metal_mesh: trimesh.Trimesh, total_quads: int = 60000,
         tot_m2n_over += dev["m2n_over_008_count"]
         tot_n2m_over += dev["n2m_over_008_count"]
 
-        brep, n_faces = _build_closed_brep(V_sw, V_lim, qf, he, val, patches, pack_faces=pack_faces)
-        if pack_faces and (brep is None or not brep.IsValid or not brep.IsSolid):
-            log.warning("[mesh-to-nurbs] packed Brep invalid; falling back to unpacked bicubic Bezier patches")
-            fallback_unpacked += 1
-            brep, n_faces = _build_closed_brep(V_sw, V_lim, qf, he, val, patches, pack_faces=False)
+        brep, info, grids = None, None, None
+        if pack_faces:
+            try:
+                grids = ql.patch_layout(qm)
+                brep, info = _build_closed_brep(V_lim, qm, patches, grids)
+            except ValueError as exc:
+                log.warning("[mesh-to-nurbs] patch layout failed: %s", exc)
+        if brep is None or not brep.IsValid or not brep.IsSolid:
+            if pack_faces:
+                log.warning("[mesh-to-nurbs] merged Brep unusable (%s); falling back to one face per quad",
+                            brep.IsValidWithLog[1][:200] if brep is not None else "not built")
+                fallback_unpacked += 1
+            grids = None
+            brep, info = _build_closed_brep(V_lim, qm, patches)
         if brep is None:
             raise RuntimeError(f"openNURBS Brep assembly returned None on component {ci}")
         all_valid = all_valid and bool(brep.IsValid)
         all_solid = all_solid and bool(brep.IsSolid)
         tot_quads += len(qf)
-        tot_faces += n_faces
+        tot_faces += info["faces"]
+        tot_edges += info["edges"]
+        tot_seam_mm += info["seam_mm"]
+        tot_cv += info["control_points"]
+        tot_ev += int((val[val > 0] != 4).sum())
+        on_seam = np.concatenate([np.concatenate(ql.grid_sides(g)) for g in grids]) if grids is not None else np.arange(len(qm.a))
+        seam_deg.append(ql.seam_angles(qm, patches, on_seam[on_seam < qm.twin[on_seam]]).max(1))
         breps.append(brep)
+        if extras is not None:
+            extras.append({"V": V_sw, "qf": qf, "seams": info["seam_lines"]})
         if return_preview:
             previews.append(pv_m)
 
@@ -1261,6 +970,7 @@ def mesh_to_nurbs_breps(metal_mesh: trimesh.Trimesh, total_quads: int = 60000,
     if tot_patch_inv:
         quality_warnings.append(f"{tot_patch_inv} patch(es) with inverted interior normals")
 
+    deg = np.concatenate(seam_deg)
     stats = {
         "components": len(breps),
         "input_components": len(shell_manifest),
@@ -1268,6 +978,12 @@ def mesh_to_nurbs_breps(metal_mesh: trimesh.Trimesh, total_quads: int = 60000,
         "shell_manifest": shell_manifest,
         "quads": int(tot_quads),
         "nurbs_faces": int(tot_faces),
+        "nurbs_edges": int(tot_edges),
+        "seam_length_mm": round(tot_seam_mm, 1),
+        "control_points": int(tot_cv),
+        "extraordinary_points": int(tot_ev),
+        "seam_angle_p99_deg": round(float(np.percentile(deg, 99)), 2),
+        "seam_angle_max_deg": round(float(deg.max()), 2),
         "packed": bool(pack_faces and tot_faces < tot_quads),
         "fallback_unpacked": int(fallback_unpacked),
         "flipped_quads": int(tot_flipped),
@@ -1306,14 +1022,171 @@ def mesh_to_nurbs_breps(metal_mesh: trimesh.Trimesh, total_quads: int = 60000,
     return (breps, stats, previews) if return_preview else (breps, stats)
 
 
+def _large_face_brep(comp: trimesh.Trimesh):
+    """(Brep, stats, preview mesh, seam lines) for one closed shell, as few large trimmed faces (surface_fit)."""
+    from . import surface_fit
+    brep, info = surface_fit.fit_brep(comp.vertices, comp.faces)
+    if brep is None or not brep.IsValid or not brep.IsSolid:
+        raise RuntimeError("large-face solid is not valid: " + (brep.IsValidWithLog[1][:200] if brep is not None else "not built"))
+    pv = trimesh.Trimesh(info["verts"], np.asarray(comp.faces), process=False)
+    vol, vol_in = sp._signed_volume(pv), sp._signed_volume(comp)
+    if vol <= 0 or abs(vol - vol_in) > 0.02 * abs(vol_in):
+        raise RuntimeError(f"large-face solid changed the volume from {vol_in:.3f} to {vol:.3f} mm3")
+    m2n, n2m, ang = info["m2n"], info["n2m"], info["angles"]
+    if max(m2n.max(), n2m.max()) > 0.2:
+        raise RuntimeError(f"large-face surface is up to {max(m2n.max(), n2m.max()):.3f} mm off the smoothed mesh")
+
+    def dist(d, pre):
+        return {f"{pre}p50_mm": round(float(np.median(d)), 4), f"{pre}p95_mm": round(float(np.percentile(d, 95)), 4),
+                f"{pre}p99_mm": round(float(np.percentile(d, 99)), 4), f"{pre}max_mm": round(float(d.max()), 4)}
+    warn = []
+    if max(m2n.max(), n2m.max()) > 0.08:
+        warn.append(f"surface is up to {max(m2n.max(), n2m.max()):.3f} mm off the smoothed mesh in places")
+    if info["tangled"]:
+        warn.append(f"{info['tangled']} face edge(s) cross each other; later booleans may fail there")
+    if info["turned"] > 20:
+        warn.append(f"{info['turned']} tiny creased spots")
+    stats = {
+        "components": 1, "input_components": 1, "skipped_components": 0, "quads": 0,
+        "nurbs_faces": info["faces"], "nurbs_edges": info["edges"], "seam_length_mm": round(info["seam_mm"], 1),
+        "control_points": info["control_points"], "extraordinary_points": 0,
+        "seam_angle_p99_deg": round(float(np.percentile(ang, 99)), 2), "seam_angle_max_deg": round(float(ang.max()), 2),
+        "seam_gap_max_mm": round(info["gap_max_mm"], 4),
+        "packed": True, "fallback_unpacked": 0, "flipped_quads": 0, "inverted_patches": 0,
+        "valid": True, "solid": True, "positive_volume": True, "volume_mm3": round(float(vol), 4),
+        **dist(n2m, ""), **dist(m2n, "m2n_"),
+        "m2n_over_008_count": int((m2n > 0.08).sum()), "n2m_over_008_count": int((n2m > 0.08).sum()),
+        "quality_ok": not warn, "quality_warnings": warn,
+    }
+    return brep, stats, pv, info["seam_lines"]
+
+
+def mesh_to_nurbs_breps(metal_mesh: trimesh.Trimesh, total_quads: int = 60000, pack_faces: bool = True,
+                        return_preview: bool = False, extras: list | None = None, layout: str = "faces"):
+    """Closed watertight triangle mesh (one or more shells) -> valid, solid bicubic Brep(s).
+    layout="faces": few large trimmed faces (surface_fit); a shell it cannot handle falls back to the quad grid.
+    layout="quads": QuadriFlow quad grid (many four-sided faces). `extras` receives per component "seams" (line segments)
+    and, for quad grids, the control net ("V", "qf")."""
+    if layout != "faces":
+        return _quad_breps(metal_mesh, total_quads, pack_faces, return_preview, extras)
+    t0 = time.time()
+    parts, shell_manifest = _check_shell_accounting(metal_mesh)
+    breps, previews, all_stats = [], [], []
+    for ci, (comp, tq) in enumerate(zip(parts, _allocate_quads(parts, total_quads))):
+        log.info("[mesh-to-nurbs] comp %d/%d: tris=%d area=%.1f, large faces", ci + 1, len(parts), len(comp.faces), comp.area)
+        try:
+            brep, st, pv, seams = _large_face_brep(comp)
+            net = {"seams": seams}
+        except Exception as exc:                                     # any failure here has a slower, proven alternative
+            log.exception("[mesh-to-nurbs] large faces failed on component %d; using the quad grid", ci + 1)
+            sub = []
+            bs, st, pvs = _quad_breps(comp, tq, pack_faces, True, sub)
+            brep, pv, net = bs[0], pvs[0], sub[0]
+            st["quality_warnings"] = st["quality_warnings"] + [f"large faces were not possible ({exc}); this part has many small faces"]
+            st["quality_ok"] = False
+        breps.append(brep)
+        previews.append(pv)
+        all_stats.append(st)
+        if extras is not None:
+            extras.append(net)
+    stats = _combine_stats(all_stats)
+    stats["shell_manifest"] = shell_manifest
+    stats["elapsed_s"] = round(time.time() - t0, 2)
+    log.info("[mesh-to-nurbs] done in %.2fs | %s", stats["elapsed_s"], {k: v for k, v in stats.items() if k != "shell_manifest"})
+    return (breps, stats, previews) if return_preview else (breps, stats)
+
+
+def _combine_stats(all_stats: list[dict]) -> dict:
+    """One summary for several converted shells or objects: totals, and the worst value of every quality measure."""
+    warnings = [w for s in all_stats for w in s["quality_warnings"]]
+    return {
+        "components": sum(s["components"] for s in all_stats),
+        "input_components": sum(s["input_components"] for s in all_stats),
+        "skipped_components": sum(s["skipped_components"] for s in all_stats),
+        "quads": sum(s["quads"] for s in all_stats),
+        "nurbs_faces": sum(s["nurbs_faces"] for s in all_stats),
+        "nurbs_edges": sum(s["nurbs_edges"] for s in all_stats),
+        "seam_length_mm": round(sum(s["seam_length_mm"] for s in all_stats), 1),
+        "control_points": sum(s["control_points"] for s in all_stats),
+        "extraordinary_points": sum(s["extraordinary_points"] for s in all_stats),
+        "seam_angle_p99_deg": max(s["seam_angle_p99_deg"] for s in all_stats),
+        "seam_angle_max_deg": max(s["seam_angle_max_deg"] for s in all_stats),
+        "packed": any(s["packed"] for s in all_stats),
+        "fallback_unpacked": sum(s["fallback_unpacked"] for s in all_stats),
+        "flipped_quads": sum(s["flipped_quads"] for s in all_stats),
+        "inverted_patches": sum(s["inverted_patches"] for s in all_stats),
+        "valid": all(s["valid"] for s in all_stats),
+        "solid": all(s["solid"] for s in all_stats),
+        "positive_volume": all(s["positive_volume"] for s in all_stats),
+        "volume_mm3": round(sum(s["volume_mm3"] for s in all_stats), 4),
+        "p50_mm": round(float(np.median([s["p50_mm"] for s in all_stats])), 4),
+        "p95_mm": round(float(max(s["p95_mm"] for s in all_stats)), 4),
+        "p99_mm": round(float(max(s["p99_mm"] for s in all_stats)), 4),
+        "max_mm": round(float(max(s["max_mm"] for s in all_stats)), 4),
+        "m2n_p50_mm": round(float(np.median([s["m2n_p50_mm"] for s in all_stats])), 4),
+        "m2n_p95_mm": round(float(max(s["m2n_p95_mm"] for s in all_stats)), 4),
+        "m2n_p99_mm": round(float(max(s["m2n_p99_mm"] for s in all_stats)), 4),
+        "m2n_max_mm": round(float(max(s["m2n_max_mm"] for s in all_stats)), 4),
+        "m2n_over_008_count": sum(s["m2n_over_008_count"] for s in all_stats),
+        "n2m_over_008_count": sum(s["n2m_over_008_count"] for s in all_stats),
+        "seam_gap_max_mm": max(s.get("seam_gap_max_mm", 0.0) for s in all_stats),
+        "quality_ok": not warnings,
+        "quality_warnings": warnings,
+    }
+
+
+def _subd_nets(sources, total_quads: int, T_flat, copy_attrs) -> list:
+    """Quad control nets (V, quads, attributes) for the SubD file; reuses the ones a quad-grid conversion already made."""
+    nets = []
+    for tm, attrs, extras in sources:
+        parts, _ = _check_shell_accounting(tm)
+        for i, (comp, tq) in enumerate(zip(parts, _allocate_quads(parts, total_quads))):
+            if "qf" in extras[i]:
+                V, qf = extras[i]["V"], extras[i]["qf"]
+            else:
+                V, qf = _quad_remesh(comp, tq)
+                _, rings, opp, _ = _build_halfedge(len(V), qf)
+                V, _ = _shrinkwrap_limit(V, qf, rings, opp, np.array([len(r) for r in rings], int), comp)
+            if T_flat is not None:
+                V = trimesh.transform_points(V, T_flat)
+            nets.append((V, qf, copy_attrs(attrs, (attrs.Name or "MeshToNURBS metal") + (f" #{i + 1}" if len(parts) > 1 else ""))))
+    return nets
+
+
+def _write_subd_3dm(model: rhino3dm.File3dm, new_breps: list, nets: list, path: str, rhino_version: int) -> None:
+    """Save `model` again with each converted metal Brep swapped for the equivalent single SubD object."""
+    from .subd3dm import quads_to_subd
+    subds = [(quads_to_subd(V, qf), at) for V, qf, at in nets]
+    brep_ids = [model.Objects[i].Attributes.Id for i in range(len(model.Objects) - len(new_breps), len(model.Objects))]
+    for oid in brep_ids:
+        model.Objects.Delete(oid)
+    for sd, at in subds:
+        model.Objects.Add(sd, at)
+    part = path + ".part"
+    try:
+        if not model.Write(part, rhino_version):
+            raise IOError("could not write the file")
+        back = rhino3dm.File3dm.Read(part)
+        got = [o.Geometry for o in back.Objects if isinstance(o.Geometry, rhino3dm.SubD)] if back else []
+        if len(got) != len(subds) or not all(g.IsValid and g.IsSolid for g in got):
+            raise IOError("read-back found a missing, invalid or open SubD")
+        os.replace(part, path)
+    finally:
+        if os.path.exists(part):
+            os.remove(part)
+
+
 def convert_3dm(mesh_3dm_path: str, out_nurbs_3dm_path: str, total_quads: int = 60000,
                 pack_faces: bool = True, rhino_version: int = 7,
                 preview_cache_path: str | None = None, metal_ids: set[str] | None = None,
-                lay_flat_xform: np.ndarray | None = None) -> dict:
+                lay_flat_xform: np.ndarray | None = None, subd_path: str | None = None,
+                layout: str = "faces") -> dict:
     """Read a finished `Mesh (Smooth)` .3dm, replace its metal mesh object(s) in-place with real closed
     solid degree (3, 3) NURBS polysurfaces, keeping all gems, blocks, layers, and materials untouched.
     When `lay_flat_xform` is provided, QuadriFlow runs in the original axis-aligned orientation (faster,
-    more uniform quads, far less distortion) and the resulting Breps + preview are transformed back to Z=0."""
+    more uniform quads, far less distortion) and the resulting Breps + preview are transformed back to Z=0.
+    `layout`: see mesh_to_nurbs_breps. `subd_path` also saves the shape as one Rhino SubD object (Rhino 7+ only; needs the
+    slow quad step); a SubD problem never fails the NURBS."""
     from . import parser, exporter
     model = rhino3dm.File3dm.Read(mesh_3dm_path)
     if model is None:
@@ -1384,6 +1257,8 @@ def convert_3dm(mesh_3dm_path: str, out_nurbs_3dm_path: str, total_quads: int = 
     all_stats = []
     new_breps = []
     pv_meshes = []
+    subd_src = []
+    seam_lines = []
     rh_flat = exporter._rh_xform(T_flat, 1.0) if T_flat is not None else None
     for oid, attrs, rm in metal_objs:
         tm, _ = parser.geometry_to_mesh(rm, scale)
@@ -1392,14 +1267,15 @@ def convert_3dm(mesh_3dm_path: str, out_nurbs_3dm_path: str, total_quads: int = 
         if T_inv is not None:
             tm = tm.copy()
             tm.apply_transform(T_inv)
+        extras = []
         if preview_cache_path:
-            breps, st, prevs = mesh_to_nurbs_breps(tm, total_quads=total_quads, pack_faces=pack_faces, return_preview=True)
+            breps, st, prevs = mesh_to_nurbs_breps(tm, total_quads=total_quads, pack_faces=pack_faces, return_preview=True, extras=extras, layout=layout)
             if T_flat is not None:
                 for pm in prevs:
                     pm.apply_transform(T_flat)
             pv_meshes.extend(prevs)
         else:
-            breps, st = mesh_to_nurbs_breps(tm, total_quads=total_quads, pack_faces=pack_faces)
+            breps, st = mesh_to_nurbs_breps(tm, total_quads=total_quads, pack_faces=pack_faces, extras=extras, layout=layout)
         if rh_flat is not None:
             for b in breps:
                 if not b.Transform(rh_flat):
@@ -1407,7 +1283,15 @@ def convert_3dm(mesh_3dm_path: str, out_nurbs_3dm_path: str, total_quads: int = 
         all_stats.append(st)
         for bi, b in enumerate(breps):
             nm = (attrs.Name or "MeshToNURBS metal") + (f" #{bi + 1}" if len(breps) > 1 else "")
-            new_breps.append((b, _copy_attrs(attrs, name_override=nm)))
+            at = _copy_attrs(attrs, name_override=nm)
+            at.WireDensity = -1                                      # no isocurves: Rhino draws only the real face edges
+            new_breps.append((b, at))
+            net = extras[bi]
+            if T_flat is not None:
+                net["seams"] = trimesh.transform_points(net["seams"].reshape(-1, 3), T_flat).reshape(-1, 2, 3)
+            seam_lines.append(net["seams"])
+        if subd_path:
+            subd_src.append((tm, attrs, extras))
 
     n_before = len(model.Objects)
     for oid, _, _ in metal_objs:
@@ -1448,7 +1332,8 @@ def convert_3dm(mesh_3dm_path: str, out_nurbs_3dm_path: str, total_quads: int = 
         os.replace(tmp_3dm, out_nurbs_3dm_path)
         if preview_cache_path and pv_meshes:
             comb = pv_meshes[0] if len(pv_meshes) == 1 else trimesh.util.concatenate(pv_meshes)
-            np.savez(tmp_pv, v=np.asarray(comb.vertices, np.float32), f=np.asarray(comb.faces, np.uint32))
+            np.savez(tmp_pv, v=np.asarray(comb.vertices, np.float32), f=np.asarray(comb.faces, np.uint32),
+                     s=np.concatenate(seam_lines).astype(np.float32))
             os.replace(tmp_pv, preview_cache_path)
     finally:
         for tp in (tmp_3dm, tmp_pv):
@@ -1459,33 +1344,21 @@ def convert_3dm(mesh_3dm_path: str, out_nurbs_3dm_path: str, total_quads: int = 
                     pass
 
     all_warnings = [w for s in all_stats for w in s["quality_warnings"]]
+    subd_mb = None
+    if subd_path:
+        try:
+            nets = _subd_nets(subd_src, total_quads, T_flat, _copy_attrs)
+            _write_subd_3dm(model, new_breps, nets, subd_path, max(7, int(rhino_version)))
+            subd_mb = round(os.path.getsize(subd_path) / 1e6, 2)
+        except Exception as exc:
+            log.exception("[mesh-to-nurbs] SubD export failed")
+            all_warnings.append(f"SubD file was not written: {exc}")
     combined = {
-        "components": sum(s["components"] for s in all_stats),
-        "input_components": sum(s["input_components"] for s in all_stats),
-        "skipped_components": sum(s["skipped_components"] for s in all_stats),
-        "quads": sum(s["quads"] for s in all_stats),
-        "nurbs_faces": sum(s["nurbs_faces"] for s in all_stats),
-        "packed": any(s["packed"] for s in all_stats),
-        "fallback_unpacked": sum(s["fallback_unpacked"] for s in all_stats),
-        "flipped_quads": sum(s["flipped_quads"] for s in all_stats),
-        "inverted_patches": sum(s["inverted_patches"] for s in all_stats),
-        "valid": all(s["valid"] for s in all_stats),
-        "solid": all(s["solid"] for s in all_stats),
-        "positive_volume": all(s["positive_volume"] for s in all_stats),
-        "volume_mm3": round(sum(s["volume_mm3"] for s in all_stats), 4),
-        "p50_mm": round(float(np.median([s["p50_mm"] for s in all_stats])), 4),
-        "p95_mm": round(float(max(s["p95_mm"] for s in all_stats)), 4),
-        "p99_mm": round(float(max(s["p99_mm"] for s in all_stats)), 4),
-        "max_mm": round(float(max(s["max_mm"] for s in all_stats)), 4),
-        "m2n_p50_mm": round(float(np.median([s["m2n_p50_mm"] for s in all_stats])), 4),
-        "m2n_p95_mm": round(float(max(s["m2n_p95_mm"] for s in all_stats)), 4),
-        "m2n_p99_mm": round(float(max(s["m2n_p99_mm"] for s in all_stats)), 4),
-        "m2n_max_mm": round(float(max(s["m2n_max_mm"] for s in all_stats)), 4),
-        "m2n_over_008_count": sum(s["m2n_over_008_count"] for s in all_stats),
-        "n2m_over_008_count": sum(s["n2m_over_008_count"] for s in all_stats),
+        **_combine_stats(all_stats),
         "quality_ok": len(all_warnings) == 0,
         "quality_warnings": all_warnings,
         "readback_ok": True,
+        "subd_mb": subd_mb,
         "readback_problems": [],
         "elapsed_s": round(sum(s["elapsed_s"] for s in all_stats), 2),
         "file_mb": round(os.path.getsize(out_nurbs_3dm_path) / 1e6, 2),

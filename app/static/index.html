@@ -65,7 +65,7 @@ button:disabled{opacity:.5;cursor:default}
 .lg .row{display:grid;grid-template-columns:1fr 1fr 1.3fr;gap:6px}.lg .row span{display:block;font-size:11px;color:#777;font-weight:400;text-transform:none;letter-spacing:0}
 .lg input,.lg select{width:100%;box-sizing:border-box;margin:0;padding:4px 6px;font-size:13px}
 #preset{margin:0 0 8px;background:#fff;color:#111;border:1px solid #111}
-#dlStep,#dlNurbs,#dlMeshNurbs{display:none;margin-top:6px;text-align:center;background:#0b5cad;color:#fff;padding:9px;border-radius:6px;text-decoration:none}
+#dlStep,#dlNurbs,#dlMeshNurbs,#dlMeshSubd{display:none;margin-top:6px;text-align:center;background:#0b5cad;color:#fff;padding:9px;border-radius:6px;text-decoration:none}
 #dlStep{background:#fff;color:#0b5cad;border:1px solid #0b5cad}
 #shapeBar{display:flex;gap:12px;flex-wrap:wrap;flex-basis:100%;order:7;align-items:center;font-size:13px;color:#444;background:#fff;border-radius:8px;padding:6px 10px}
 #shapeBar label{display:flex;align-items:center;gap:5px;white-space:nowrap}
@@ -166,7 +166,7 @@ input[type=file]::file-selector-button{border:0;background:var(--navy-800);color
 input[type=checkbox]{accent-color:var(--gold-600)}
 .opts{gap:7px}.opt{font-size:13px;color:var(--navy-800)}
 #b{position:sticky;bottom:0;z-index:3;margin:18px 0 0;padding:14px;font-size:15px;border-radius:12px;box-shadow:0 -14px 14px -6px #fff,0 8px 22px rgba(176,141,91,.35);text-transform:uppercase;letter-spacing:.1em}
-#dl,#dlMeshNurbs,#dlNurbs,#dlStep{border-radius:10px;font-size:13px;font-weight:600;padding:11px}
+#dl,#dlMeshNurbs,#dlMeshSubd,#dlNurbs,#dlStep{border-radius:10px;font-size:13px;font-weight:600;padding:11px}
 #msg{background:var(--ivory-50);border:1px solid var(--ivory-100);border-radius:10px;padding:10px 12px;color:#41536b;line-height:1.5}
 #msg:empty{display:none}
 form::after{content:"";display:block;height:20px}
@@ -272,7 +272,8 @@ button:focus-visible{outline:2px solid var(--gold-500);outline-offset:2px}
 <label>Head finish</label>
 <select name="finish"><option value="dome">Domed (flat to the table)</option><option value="flush">Flush with crown (angled)</option></select>
 <div class="sec"><i>3</i>Output</div><label>Save .3dm as</label>
-<select name="rhino_version" title="Older versions also open in newer Rhino. Pick the oldest Rhino that has to open the file."><option value="8">Rhino 8 (opens in 8 and newer)</option><option value="7" selected>Rhino 7 (opens in 7 and 8)</option><option value="6">Rhino 6 (opens in 6, 7 and 8)</option><option value="5">Rhino 5 (opens in 5 and newer)</option></select>
+<select name="rhino_version" title="Older versions also open in newer Rhino. Pick the oldest Rhino that has to open the file."><option value="8">Rhino 8 (opens in 8 and newer)</option><option value="7">Rhino 7 (opens in 7 and 8)</option><option value="6">Rhino 6 (opens in 6, 7 and 8)</option><option value="5" selected>Rhino 5 (opens in 5 and newer)</option></select>
+<label class="opt" id="subdOpt" style="display:none"><input type="checkbox" id="subdOn"> Also make a single SubD object (Rhino 7+ only, about 15 min more)</label>
 <div id="layerH" style="display:none"><label>Per stone group</label>
 <div class="dim" style="font-size:12px;color:#777;margin-bottom:4px">Height in mm (blank = same as above) · stone size in % · what stays fixed when the size changes</div>
 <div id="layerHBox" class="opts"></div></div>
@@ -298,6 +299,7 @@ button:focus-visible{outline:2px solid var(--gold-500);outline-offset:2px}
 <button id="b" disabled>Trim prongs</button>
 <a id="dl" href="#">Download trimmed.3dm (MESH only — not NURBS)</a>
 <a id="dlMeshNurbs" href="#">Download trimmed_mesh_to_nurbs.3dm (editable NURBS)</a>
+<a id="dlMeshSubd" href="#" title="The same surface as one Rhino SubD object with no surface seams. Rhino draws its control grid as thin lines; hide them in Options > View > Display Modes > Shaded > Objects > SubD.">Download trimmed_subd.3dm (single SubD object, Rhino 7+)</a>
 <a id="dlNurbs" href="#">Download trimmed_nurbs.3dm (OCCT NURBS)</a>
 <a id="dlStep" href="#">Download trimmed.step (same, as STEP)</a>
 <div id="msg"></div>
@@ -357,7 +359,7 @@ button:focus-visible{outline:2px solid var(--gold-500);outline-offset:2px}
 <div id="views">
   <div class="pane"><h3>Original</h3><div class="cv" id="v1"><div class="ph">Choose a .3dm file to preview it</div></div>
     <div class="legend"><i style="background:#dbe9ff"></i>Gems<i style="background:#e8b84a"></i>Metal (prongs &amp; body)</div></div>
-  <div class="pane"><h3>Result <span id="srcTog" title="Mesh (Smooth) = instant unified smooth solid; Mesh → NURBS = automatic quad-remesh + SubD bicubic NURBS polysurface; NURBS (OCCT) = optional exact OpenCascade B-rep"><button type="button" data-src="mesh" class="on">Mesh (Smooth)</button><button type="button" data-src="m2n" disabled>Mesh → NURBS</button><button type="button" data-src="nurbs" disabled>NURBS (OCCT)</button></span></h3><div class="cv" id="v2"><div class="ph">The trimmed result appears here</div></div>
+  <div class="pane"><h3>Result <span id="srcTog" title="Mesh (Smooth) = instant unified smooth solid; Mesh → NURBS = one closed NURBS solid with few, large faces; NURBS (OCCT) = optional exact OpenCascade B-rep"><button type="button" data-src="mesh" class="on">Mesh (Smooth)</button><button type="button" data-src="m2n" disabled>Mesh → NURBS</button><button type="button" data-src="nurbs" disabled>NURBS (OCCT)</button></span></h3><div class="cv" id="v2"><div class="ph">The trimmed result appears here</div></div>
     <div class="legend"><i style="background:#dbe9ff"></i>Gems<i style="background:#e8b84a"></i>Metal (prongs &amp; body)</div></div>
 </div>
 </div>
@@ -472,6 +474,12 @@ function buildGeometry(o){
   if (location.search.includes('nocrease')) { geo.computeVertexNormals(); return geo; }
   try { const c = toCreasedNormals(geo, 35 * Math.PI / 180); c.userData.f = c.index ? null : faces; geo.dispose(); return c; }
   catch (e) { geo.computeVertexNormals(); return geo; }
+}
+
+// The true face boundaries of a NURBS result (what Rhino draws), shown by the "Edges" overlay instead of guessed creases.
+function seamGeometry(o){
+  if (!o.seams) return undefined;
+  return new THREE.BufferGeometry().setAttribute("position", new THREE.BufferAttribute(decode(o.seams, Float32Array), 3));
 }
 
 function makeView(host){
@@ -1017,12 +1025,17 @@ file.onchange = async () => {
   } catch(e){ if (fgen === FILE_GEN) { endLoad(); msg("Error: "+e.message); } }
 };
 
+let JOB_SUBD = false;
+const syncSubd = () => { const ok = +$("f").rhino_version.value >= 7; $("subdOpt").style.display = ok ? "" : "none"; if (!ok) $("subdOn").checked = false; };
+$("f").rhino_version.addEventListener("change", syncSubd); syncSubd();
+
 $("f").onsubmit = async e => {
   e.preventDefault();
+  JOB_SUBD = $("subdOn").checked;
   const sgen = ++SUBMIT_GEN;
   const fgen = FILE_GEN;
   resetNurbs(false);
-  setBusy(true, "Trimming…"); $("dl").style.display="none"; $("dlMeshNurbs").style.display="none"; $("dlStep").style.display="none"; $("dlNurbs").style.display="none";
+  setBusy(true, "Trimming…"); $("dl").style.display="none"; $("dlMeshNurbs").style.display="none"; $("dlMeshSubd").style.display="none"; $("dlStep").style.display="none"; $("dlNurbs").style.display="none";
   const runOcct = !!$("f").nurbs.checked;
   msg("Processing… creating smooth unified mesh" + (runOcct ? " (+ legacy OpenCascade NURBS, several minutes)." : "; Mesh → NURBS will launch automatically right after."));
   startLoad("v2", "Sending to server…", "");
@@ -1339,6 +1352,7 @@ function resetNurbs(canNurbs){
   delete dlm.dataset.busy;
   dlm.removeAttribute("href");
   dlm.style.opacity = ""; dlm.style.pointerEvents = ""; dlm.style.display = "none";
+  $("dlMeshSubd").style.display = "none";
   $("srcTog").querySelector('[data-src="nurbs"]').disabled = !canNurbs;
   $("cmpBtn").disabled = !canNurbs;
   $("look").querySelector('[value="dev"]').disabled = true;
@@ -1346,6 +1360,7 @@ function resetNurbs(canNurbs){
   clearMeasure(views.v2); renderParts();
 }
 async function startMeshToNurbs(job){
+  const M2N_SUBD = JOB_SUBD;
   const gen = ++M2N_GEN;
   if (M2N_TIMER) { clearInterval(M2N_TIMER); M2N_TIMER = null; }
   if (M2N_TICK) { clearInterval(M2N_TICK); M2N_TICK = null; }
@@ -1357,7 +1372,7 @@ async function startMeshToNurbs(job){
   const dlm = $("dlMeshNurbs");
   const T0 = Date.now();
   const clock = () => { const sec = Math.round((Date.now() - T0) / 1000); return Math.floor(sec / 60) + ":" + String(sec % 60).padStart(2, "0"); };
-  const label = () => `Editable NURBS file is being prepared automatically… ${clock()} (usually 2\u20135 min). Keep this page open — the download button appears here. ⟳`;
+  const label = () => `Editable NURBS file is being prepared automatically… ${clock()} (usually ${JOB_SUBD ? "15\u201325" : "2\u20134"} min). Keep this page open — the download button appears here. ⟳`;
   const stopTimers = () => {
     if (M2N_TIMER) { clearInterval(M2N_TIMER); M2N_TIMER = null; }
     if (M2N_TICK) { clearInterval(M2N_TICK); M2N_TICK = null; }
@@ -1372,7 +1387,7 @@ async function startMeshToNurbs(job){
   }, 1000);
   dlm.style.display = "block"; dlm.style.opacity = ".55"; dlm.style.pointerEvents = "none";
   try {
-    const r = await fetch("/api/mesh-to-nurbs/" + job, {method:"POST", signal: ac.signal});
+    const r = await fetch("/api/mesh-to-nurbs/" + job, {method:"POST", signal: ac.signal, body: new URLSearchParams({subd: M2N_SUBD})});
     if (JOB !== job || M2N_GEN !== gen) return;
     if (!r.ok) { stopTimers(); btn.textContent = "Mesh → NURBS (err)"; dlm.textContent = "Editable NURBS file could not be started"; dlm.style.opacity = "1"; return; }
   } catch (e) {
@@ -1405,9 +1420,10 @@ async function startMeshToNurbs(job){
         M2N_TITLE_TIMER = setTimeout(() => { document.title = M2N_TITLE0; M2N_TITLE_TIMER = null; }, 60000);
         dlm.scrollIntoView({block: "nearest", behavior: "smooth"});
         const s = st.stats || {};
+        if (s.subd_mb) { $("dlMeshSubd").href = "/api/download-mesh-subd/" + job; $("dlMeshSubd").style.display = "block"; }
         const bidi = s.m2n_p95_mm != null ? `, M→N p95=${s.m2n_p95_mm} / max=${s.m2n_max_mm} mm` : "";
         const warn = (s.quality_warnings && s.quality_warnings.length) ? `\n  Quality notes: ${s.quality_warnings.join("; ")}.` : "";
-        $("msg").textContent += `\nMesh → NURBS ready: ${s.quads} quads → ${s.nurbs_faces} smooth C² NURBS face(s), solid=${s.solid}, valid=${s.valid}, flipped=${s.flipped_quads ?? 0}, err p50=${s.p50_mm} / p95=${s.p95_mm} mm${bidi} (${s.file_mb} MB, ${s.elapsed_s}s).${warn}`;
+        $("msg").textContent += `\nMesh → NURBS ready: ${s.nurbs_faces} NURBS faces, ${s.nurbs_edges} edges (tick “Edges” to see them), solid=${s.solid}, valid=${s.valid}, err p50=${s.p50_mm} / p95=${s.p95_mm} mm${bidi} (${s.file_mb} MB, ${s.elapsed_s}s).${warn}`;
       } else if (st.status === "error") {
         stopTimers();
         btn.textContent = "Mesh → NURBS (failed)";
@@ -1434,7 +1450,7 @@ async function setSource(s){
       const r = await fetch("/api/preview-mesh-nurbs/" + reqJob), j = await r.json();
       if (JOB !== reqJob || SRC_GEN !== sgen) return;
       if (!r.ok) throw new Error(j.detail || r.status);
-      M2N_ITEMS = j.objects.map(o => ({id:200000 + o.i, idx:o.i, nurbs:true, name:o.name, layer:o.layer, kind:o.kind, color:o.color, geo:buildGeometry(o)}));
+      M2N_ITEMS = j.objects.map(o => ({id:200000 + o.i, idx:o.i, nurbs:true, name:o.name, layer:o.layer, kind:o.kind, color:o.color, geo:buildGeometry(o), _edges:seamGeometry(o)}));
     } catch (e) { if (JOB === reqJob && SRC_GEN === sgen) { endLoad(); msg("Could not load Mesh → NURBS: " + e.message); } return; }
     endLoad();
   }
