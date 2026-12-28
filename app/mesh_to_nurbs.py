@@ -91,12 +91,13 @@ def _needs_qf_proxy(m: trimesh.Trimesh) -> bool:
     return int((asp > 50.0).sum()) >= 45
 
 
-def _build_qf_proxy(comp: trimesh.Trimesh, voxel: float = 0.040, gauss_mm: float = 0.040,
+def _build_qf_proxy(comp: trimesh.Trimesh, voxel: float = 0.040, gauss_mm: float = 0.018,
                     max_faces: int = 360000) -> trimesh.Trimesh:
     """Rebuild a clean, uniformly triangulated exact-SDF proxy strictly for QuadriFlow topology
     extraction while keeping the untouched input mesh as the shrinkwrap & deviation target.
-    The gentle 0.040 mm Gaussian clears sub-quad-scale micro-creases that poison QuadriFlow's
-    cross-field solver (cutting raw inverted quads 3-4x and eliminating 0.7 mm hole collapses)."""
+    The mild 0.018 mm groove-preserving Gaussian (groove_sigma=0.008 mm) clears sub-quad-scale
+    micro-creases that poison QuadriFlow's cross-field solver without blurring narrow 0.15 mm
+    castle divider grooves."""
     pad = max(0.25, gauss_mm * 4.0)
     lo, hi = comp.bounds[0] - pad, comp.bounds[1] + pad
     vx = sp._choose_voxel(lo, hi, voxel, max_voxels=65e6)
@@ -109,7 +110,7 @@ def _build_qf_proxy(comp: trimesh.Trimesh, voxel: float = 0.040, gauss_mm: float
     sp._refine_narrow_band_exact_sdf(sdf, occ, comp, lo, vx, max(0.14, 2.5 * gauss_mm))
     del occ
     if gauss_mm > 0:
-        sdf = sp._groove_preserving_smooth(sdf, vx, gauss_mm, groove_sigma_mm=0.012)
+        sdf = sp._groove_preserving_smooth(sdf, vx, gauss_mm, groove_sigma_mm=min(0.008, gauss_mm * 0.5))
     img = vtk.vtkImageData()
     img.SetOrigin(float(lo[0]), float(lo[1]), float(lo[2]))
     img.SetSpacing(vx, vx, vx)
@@ -183,12 +184,37 @@ def _score_quad_mesh(qv: np.ndarray, qf: np.ndarray, ref_mesh: trimesh.Trimesh,
         ds[i] = np.sqrt(float(d2))
     m_p99 = float(np.percentile(ds, 99))
     m_max = float(ds.max())
+    # Also check reverse direction (sampled Q->ref) to catch sunken dents/pinches (e.g. s1 shoulder notch, s3 strut neck)
+    r_loc = vtk.vtkStaticCellLocator()
+    r_loc.SetDataSet(sp._trimesh_to_vtk(ref_mesh))
+    r_loc.BuildLocator()
+    sv = qv[::max(1, len(qv) // 20000)]
+    ns = np.empty(len(sv), np.float64)
+    for i, p in enumerate(sv):
+        r_loc.FindClosestPoint(p.tolist(), cl, cid, sid, d2)
+        ns[i] = np.sqrt(float(d2))
+    n_p99 = float(np.percentile(ns, 99))
+    n_max = float(ns.max())
     q_short = max(0.0, (float(target_quads) - len(qf)) / max(float(target_quads), 1.0))
-    score = df_neg * 2.0 + df_bad * 0.5 + max(0.0, m_max - 0.15) * 300.0 + m_p99 * 500.0 + q_short * 400.0
-    ok = (df_neg <= 60) and (df_bad <= 160) and (len(qf) >= 0.90 * target_quads) and (m_max <= 0.25)
+    score = (
+        df_neg * 2.0
+        + df_bad * 0.5
+        + max(0.0, m_max - 0.15) * 300.0
+        + max(0.0, n_max - 0.10) * 400.0
+        + (m_p99 + n_p99) * 400.0
+        + q_short * 400.0
+    )
+    ok = (
+        (df_neg <= 60)
+        and (df_bad <= 160)
+        and (len(qf) >= 0.90 * target_quads)
+        and (m_max <= 0.25)
+        and (n_max <= 0.15)
+    )
     return {
         "quads": int(len(qf)), "df_neg": df_neg, "df_bad": df_bad,
         "m_p99": round(m_p99, 4), "m_max": round(m_max, 4),
+        "n_p99": round(n_p99, 4), "n_max": round(n_max, 4),
         "score": round(score, 1), "ok": bool(ok),
     }
 
@@ -290,7 +316,7 @@ def _quad_remesh(tri_mesh: trimesh.Trimesh, target_quads: int, max_input_tris: i
         if cm is None:
             try:
                 log.info("[mesh-to-nurbs] building %.3fmm exact-SDF QuadriFlow proxy (target_quads=%d)", vx_p, target_quads)
-                cand_px = _build_qf_proxy(src_m, voxel=vx_p, gauss_mm=0.040, max_faces=max_input_tris)
+                cand_px = _build_qf_proxy(src_m, voxel=vx_p, gauss_mm=0.018, max_faces=max_input_tris)
                 po, pn = sp._edge_topology(cand_px)
                 if cand_px.is_watertight and po == 0 and pn == 0 and len(cand_px.faces) >= 4:
                     cm = cand_px

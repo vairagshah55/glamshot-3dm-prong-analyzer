@@ -732,7 +732,7 @@ $("identify").onclick = () => {
   identifyOn = !identifyOn;
   $("identify").classList.toggle("on", identifyOn);
   for (const v of Object.values(views)) v.r.domElement.style.cursor = identifyOn ? "crosshair" : "";
-  if (!identifyOn) { highlight(null); $("pickInfo").hidden = true; }
+  if (!identifyOn) { picked = null; highlight(null); $("pickInfo").hidden = true; }
   else { $("pickInfo").hidden = false; $("pickInfo").textContent = "Click any part in the Original or Result view."; }
 };
 
@@ -1212,7 +1212,7 @@ $("secLook").onclick = () => {
 // ---- tools: close-up and measuring ---------------------------------------------------------------------------------
 function setTool(t){
   TOOL = TOOL === t ? null : t;
-  if (TOOL) { identifyOn = false; $("identify").classList.remove("on"); highlight(null); $("pickInfo").hidden = true; }
+  if (TOOL) { identifyOn = false; picked = null; $("identify").classList.remove("on"); highlight(null); $("pickInfo").hidden = true; }
   $("closeup").classList.toggle("on", TOOL === "closeup");
   $("measure").classList.toggle("on", TOOL === "measure");
   allViews(v => v.r.domElement.style.cursor = TOOL ? "crosshair" : (identifyOn ? "crosshair" : ""));
@@ -1331,7 +1331,7 @@ function resetNurbs(canNurbs){
   M2N_ITEMS = null;
   if (NURBS_ITEMS) NURBS_ITEMS.forEach(disposeIt);
   NURBS_ITEMS = null; DEV_STATS = null;
-  SRC = "mesh"; HIDDEN.clear(); SOLO = null; PCOL.clear();
+  SRC = "mesh"; HIDDEN.clear(); SOLO = null; PCOL.clear(); picked = null;
   for (const b of $("srcTog").querySelectorAll("button")) b.classList.toggle("on", b.dataset.src === "mesh");
   const m2nBtn = $("srcTog").querySelector('[data-src="m2n"]');
   m2nBtn.disabled = true; m2nBtn.textContent = "Mesh → NURBS";
@@ -1453,6 +1453,7 @@ async function setSource(s){
   for (const b of $("srcTog").querySelectorAll("button")) b.classList.toggle("on", b.dataset.src === s);
   const v2 = show("v2", s === "nurbs" ? NURBS_ITEMS : (s === "m2n" ? M2N_ITEMS : MESH_ITEMS), false);
   syncCameras(views.v1, v2);
+  if (!identifyOn) picked = null;
   highlight(picked); renderParts();
 }
 $("srcTog").onclick = e => { const b = e.target.closest("button"); if (b && !b.disabled) setSource(b.dataset.src); };
