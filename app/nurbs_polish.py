@@ -33,7 +33,7 @@ from OCP.collections import (
     List_TopoDS_Shape,
 )
 
-from . import tessellate
+from . import castle, tessellate
 from .logging_setup import get_logger
 
 log = get_logger()
@@ -425,8 +425,9 @@ def clean_azur_bores(shape, frames) -> tuple:
 
 
 # ------------------------------------------------------------------ GEM_RETAINER trim & round
-def _retainer_zones(mesh, frames) -> list[dict]:
-    """Find stones surrounded by sharp flat-topped boxy retaining walls (e.g., scalloped/castle diamond rows)."""
+def _retainer_zones(mesh, frames, heights=None) -> list[dict]:
+    """Find stones surrounded by sharp flat-topped boxy retaining walls (e.g., scalloped/castle diamond rows).
+    heights: per stone, the tip height asked for by the user (mm above the girdle) or None."""
     if mesh is None or not len(mesh.faces) or not frames:
         return []
     cen = np.asarray(mesh.triangles_center, float)
@@ -450,12 +451,16 @@ def _retainer_zones(mesh, frames) -> list[dict]:
         # Ignore already-tall standalone prongs (> crown_h + 0.55) handled by the main prong trimmer
         if cur_top > crown_h + 0.55:
             continue
-        # Trim boxy castle/retainer walls around small stones down gently so they look sleek (not chunky blocks),
-        # while keeping larger stone prongs/domes proud of the table (only trimming genuinely excess walls > crown_h + 0.08).
-        if g.radius < 1.1:
-            target_h = min(cur_top, max(0.14, 0.52 * crown_h))
+        # Finished height of the tips. Small stones: castle_height(), or the height asked for this stone. Larger stones
+        # keep their walls proud of the table (only genuinely excess walls > crown_h + 0.08 come down).
+        small = g.radius < castle.SMALL_STONE_R
+        want = None if heights is None else heights[gi]
+        if small:
+            apex = min(castle.castle_height(crown_h) if want is None else max(float(want), 0.05),
+                       cur_top + castle.MAX_RAISE_MM)
         else:
-            target_h = min(cur_top, crown_h + 0.08)
+            apex = min(cur_top, crown_h + 0.08)
+        target_h = min(cur_top, apex)
         zones.append({
             "gem_idx": gi,
             "center": np.asarray(g.center, float),
@@ -465,6 +470,8 @@ def _retainer_zones(mesh, frames) -> list[dict]:
             "crown_h": crown_h,
             "cur_top": cur_top,
             "target_h": target_h,
+            "apex": float(apex),
+            "small": bool(small),
             "trim": bool(cur_top - target_h > 0.02),
         })
     return zones

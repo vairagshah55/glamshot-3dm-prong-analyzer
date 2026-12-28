@@ -1,8 +1,8 @@
 # `glamshot-3dm-prong-analyzer` — Complete Engineering Handoff (`HANDOFF_V2.md`)
 
-> **Updated:** 2026-12-28 (`IST`, `+05:30`)
-> **Branch:** `version1.0` at **`3bdd03b`** (pushed to `origin/version1.0`; the seam-line fix in **Section 0** is in the working tree, not committed)
-> **Python / Tests:** Current working tree: all 84 tests pass (run in groups; the async Mesh-to-NURBS API test needs about 2 min on its own). Earlier: Python `3.13.7` in `.venv/`, **`77 passed, 443 warnings` (`191.56s`)** at `3acc41f`; after the `Meshtonurb3` fixes (`3bdd03b`), `tests/test_audit_fixes.py` + `tests/test_mesh_to_nurbs.py` passed (**`16 passed, 221 warnings`, `137.94s`**) and `node --check` passed on the `app/static/index.html` module script (`exit=0`) *(note: `numpy 2.6.0rc1` causes VTK `result.shape = shape` deprecation warnings)*.
+> **Updated:** 2026-12-29 (`IST`, `+05:30`)
+> **Branch:** `version1.0` (large-face NURBS: `fbdfd12`; small-prong domes and stone seats: the commit after it)
+> **Python / Tests:** All 104 tests pass (run in groups; the async Mesh-to-NURBS API test needs about 2 min on its own). Earlier: Python `3.13.7` in `.venv/`, **`77 passed, 443 warnings` (`191.56s`)** at `3acc41f`; after the `Meshtonurb3` fixes (`3bdd03b`), `tests/test_audit_fixes.py` + `tests/test_mesh_to_nurbs.py` passed (**`16 passed, 221 warnings`, `137.94s`**) and `node --check` passed on the `app/static/index.html` module script (`exit=0`) *(note: `numpy 2.6.0rc1` causes VTK `result.shape = shape` deprecation warnings)*.
 > **Current User Priority (2026-12-28):** Visually the ring is acceptable overall (smaller items like prong rounding/heights can wait). **The #1 blocker is now real CAD-designer feedback from Rhino: far too many rectangular NURBS Brep face seam lines across the ring body** (see **Section 7** below for exact measured numbers, verification of an independent agent's brief, and **potential** — not yet finalized — fixes).
 > **Companion docs:**
 > - `AGENTS.md` — auto-loaded workspace context & original `Current/` vs `Expected/` defect list.
@@ -11,7 +11,33 @@
 
 ---
 
-## 0. READ FIRST — Large-face NURBS, Rhino 5 by default (2026-12-28, uncommitted)
+## 0. READ FIRST — Compared with `Ring V2`: small prongs and stone seats (2026-12-29)
+
+`Ring V2.3dm` (designer's hand-finished meshes) was aligned to the raw file by its 25 stones and compared with our output everywhere, not only by eye.
+
+**Small prongs beside the white stones (user's complaint: "very flat").** They are cut from the band (`STATIC`), not separate prong parts. A flat ring cutter sliced them at `0.52 x crown` = 0.15 mm above the girdle, below even the raw file (0.20). Ring V2: peak 0.26-0.27 mm, sloping to 0.15-0.18 at the sides.
+- `app/castle.py` (new): takes each prong's own outline and rebuilds its top as a dome, `castle_height()` = `0.85 x crown`. Result: 0.25 mm, within about 0.02 mm of Ring V2 along the profile.
+- Metal that runs on into the band (the wall behind the last stone) is not domed: it left a lump. Metal that carries on upwards is never cut.
+- A height typed for a stone group now also drives these prongs. Before, it was ignored for them.
+- The page stored *suggested* heights in the browser as if typed, so an old 0.15 would have survived the fix, and a second file inherited the first one's heights. Suggested values are now marked `data-auto` and not stored.
+
+**Stone seats.** Metal filled about 12% of every white stone in our output (14% in the raw file) and 0% in Ring V2: the designer cuts seats by hand. `app/seats.py` (new, option `cut_seats`, ticked by default on the page, off by default in the API) takes each stone's shape out of the smoothed distance field, with 0.02 mm play where a seat is needed (Ring V2: 0.02-0.04) and none where the seat was already modelled.
+- **Cut after smoothing, not before.** Cutting first wore the prong tips off the stone: at 0.9 of the stone's radius they covered 11% of the edge, against 51% in Ring V2. Cutting afterwards gives 41-45%.
+- Seats follow stones resized on the page. The OpenCascade NURBS route does not cut seats.
+
+**Distance to Ring V2 (99% of the surface within):** 0.205 mm before, 0.109 mm now. What is left:
+- The size tag inside the band and the engraved logo: left alone on the user's instruction.
+- Ring V2's stones are about 6% larger (white 1.75 against 1.65 mm, sapphire 2.65 against 2.5). Not changed automatically; use Size (%) per stone group.
+- Sapphire prongs: median 0.47 mm above the girdle against 0.49 mm.
+
+**NURBS file of the new shape (real ring, full run through the server, Rhino 5).** 197 faces / 741 edges / 983 mm of edges (152 / 621 / 902 before: the domes and seats add detail), 485,917 control points, one valid closed solid, volume 231.56 mm3, largest distance to the smooth mesh 0.029 mm, largest seam gap 0.011 mm (one spot, 0.015 mm long), 19.1 MB. Mesh about 2 min, NURBS 3 to 5 min. Face counts differ a little from run to run (189 to 207 seen).
+- **Sharp corners:** two seams leaving a corner almost side by side (down to 5 deg) left a sliver that OpenCascade could not fill. `open_corners` slides such a corner until the seams part; `corner_min_deg` is reported, with a quality note under 12 deg.
+- **Folds beside a border:** guide points outside a border were dropped once an early, coarse fit missed them; with nothing to hold on to, the surface folded right beside its corner. They now keep a small weight. About a quarter of the surfaces still have a tiny fold within 0.05 mm outside their border: trimmed away, but a suspect if an edit in Rhino fails.
+- **Preview showed a hole in the band while the file was fine:** `tessellate.brep_to_shape` finds the borders again by closest points, and beside a fold one landed on the wrong side, so the mesher dropped the largest surface. `_untangle` finds such points again from their neighbours; `_fill_lost` retries a surface on its own; a surface still missing is logged.
+- **Edits checked with OpenCascade on this file:** cut in half and drilled hole right; 35 of 36 random balls/posts/cuts right. One post at the side of the band (-9.1, -1.6, -0.6) gave an invalid solid, and one ball at the bottom of the band gave a valid solid 0.23 mm3 off. **Not yet opened in real Rhino 5.**
+- **Tried and dropped:** forcing the surface straight on past its border (cost up to 0.09 mm of accuracy on the metal); more rounds of seam refinement (tangles the seams; two is right).
+
+### 0.0 Large-face NURBS, Rhino 5 by default (2026-12-28)
 
 **The designer uses Rhino 5.** Files are Rhino 5 unless another version is picked (`DEFAULT_RHINO` in `app/main.py`). Rhino 5 has no SubD, so SubD is an opt-in checkbox shown only for Rhino 7/8. Sprues are out of scope: the designer removes them.
 
@@ -97,7 +123,7 @@ Section 7 below is the investigation that led here; where it disagrees with this
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 
-# Run full automated test suite (91 tests; several minutes, faster split over 3-4 terminals)
+# Run full automated test suite (104 tests; several minutes, faster split over 3-4 terminals)
 .\.venv\Scripts\python.exe -m pytest -v
 
 # Run targeted audit + Mesh-to-NURBS tests (~2m18s, 16 tests)
@@ -128,7 +154,7 @@ python -m venv .venv
 | **Output format (hard rule)** | Final file **MUST** be editable **`.3dm` NURBS polysurface** (`rhino3dm.Brep` with curved degree `(3, 3)` `ON_NurbsSurface` faces, valid, closed, solid, positive outward volume — **NOT** baked triangle meshes and **NOT** flat triangles from `Brep.CreateFromMesh`). |
 | **Cached render meshes** | Not required in output `.3dm`. |
 | **Metal merging** | Merge all metal into one closed solid, preserving gems, block instances, layers, materials, attributes, and `mm` units. |
-| **Heights & grooves** | Big sapphire prongs (`Gem 01`): **`+2%` above crown** (`round(crown_h * 1.02, 2)` ≈ `0.45 mm` above girdle). White-diamond castle walls (`Gem 03`): trimmed (`max(0.14, 0.52 * crown_h)` ≈ `0.15 mm` above girdle) AND rounded, **keeping narrow divider grooves deep and unfilled**. |
+| **Heights & grooves** | Big sapphire prongs (`Gem 01`): **`+2%` above crown** (`round(crown_h * 1.02, 2)` ≈ `0.45 mm` above girdle). White-diamond castle prongs (`Gem 03`): one dome each, `0.85 * crown_h` ≈ `0.25 mm` above girdle (see Section 0), **keeping narrow divider grooves deep and unfilled**. |
 | **External APIs / cost** | Stay **100% open-source** right now (no Rhino.Compute, no Gemini API calls). `Rhino.Compute` (~`\$0.10`/vCPU-hr) remains the top commercial upgrade if approved later; Gemini Vision API key exists for optional semantic/QA/natural-language planning only (never raw 3D geometry/coordinates). |
 | **Logging** | Keep `app/logging_setup.py` and backend progress logs intact. |
 | **Latency** | Low-volume, on-demand; a few minutes per ring is acceptable. Note: ~16m 41s on `tmp_o3ofje5` happened because all 3 `QuadriFlow` retry candidates ran (not a hang/crash). |
@@ -169,7 +195,7 @@ python -m venv .venv
 | `app/parser.py`, `app/exporter.py`, `app/rhino_version.py`, `app/logging_setup.py`, `app/resources.py` | Full-coverage cached Brep check, unit validation (`Decimeters` / `Yards` / `Mils`), atomic `.part` exports, Rhino `5/6/7/8` re-save & readback, closed-stdout-safe logging, RAM-based worker sizing via `psutil`. |
 | `app/geometry_engine.py`, `app/analysis.py`, `app/trimmer.py`, `app/extend.py`, `app/tessellate.py`, `app/preview.py`, `app/compare.py` | Stone-frame fitting, prong height/roundness recommendations, `manifold3d` trimming/doming/Taubin smoothing, extension/bead rounding/thin-strand filter, OCCT tessellation for Save Small files, preview payloads, reference alignment/heatmap (`compare.py` still wired to OCCT only). |
 | `app/nurbs.py`, `app/nurbs_polish.py`, `app/brep3dm.py` | Legacy opt-in `NURBS (OCCT)` pipeline + custom openNURBS binary Brep encoder (reused by `mesh_to_nurbs.py` to write real degree `(3, 3)` `ON_Brep` solids). |
-| `tests/` | **77 tests** (`test_audit_fixes.py` has 12 regression tests covering serial-tile thread safety, shell accounting, dual-diagonal flatness, quad allocation, parser units & partial Brep, sigma/Rhino 8, manifest/readback, `lay_flat` preview alignment, `_unfold_triangles`, `NaN` rejection & proxy detection, `smooth_voxel_mm=0.036` default, and `_score_quad_mesh`). |
+| `tests/` | **104 tests** (`test_audit_fixes.py` has 12 regression tests covering serial-tile thread safety, shell accounting, dual-diagonal flatness, quad allocation, parser units & partial Brep, sigma/Rhino 8, manifest/readback, `lay_flat` preview alignment, `_unfold_triangles`, `NaN` rejection & proxy detection, `smooth_voxel_mm=0.036` default, and `_score_quad_mesh`). |
 
 ---
 

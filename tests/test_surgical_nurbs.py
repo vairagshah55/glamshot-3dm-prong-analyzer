@@ -209,7 +209,7 @@ def test_mixed_stone_rec_layer_heights_and_shallow_bore_detection():
         s = target_r / ge.analyze_gem(g).radius
         g.apply_scale(s)
         return g
-    # 1) Mixed stone layers: big stones get crown_h + 0.05, small stones get capped 0.52 * crown_h
+    # 1) Mixed stone layers: big stones get crown_h + 0.05, small stones end just under the table
     g_big = _scaled_gem(1.25)
     g_sm = _scaled_gem(0.83)
     p_big = SimpleNamespace(index=0, kind="GEM", layer="Gem 01", mesh=g_big, name="big", obj_id=0)
@@ -219,7 +219,9 @@ def test_mixed_stone_rec_layer_heights_and_shallow_bore_detection():
     p_pr = SimpleNamespace(index=2, kind="PRONG", layer="Metal", mesh=pr, name="p", obj_id=2)
     a = analysis.analyze([p_big, p_sm, p_pr])
     assert "Gem 01" in a["rec_layer_heights"] and "Gem 03" in a["rec_layer_heights"]
-    assert a["rec_layer_heights"]["Gem 01"] > a["rec_layer_heights"]["Gem 03"] + 0.2
+    sm = ge.analyze_gem(g_sm)
+    assert a["rec_layer_heights"]["Gem 01"] > a["rec_layer_heights"]["Gem 03"] + 0.05
+    assert 0.7 * (sm.table_h - sm.girdle_h) < a["rec_layer_heights"]["Gem 03"] < sm.table_h - sm.girdle_h
 
     # 2) Shallow 0.035 mm bore intrusion is caught (matching real ring collet wedges)
     fr = ge.analyze_gem(g_big)
@@ -235,7 +237,7 @@ def test_mixed_stone_rec_layer_heights_and_shallow_bore_detection():
     assert bores and bores[0]["has_intrusion"], bores
 
 
-def test_retainer_zones_trims_small_castle_walls_below_raw_height():
+def test_retainer_zones_trim_only_castle_walls_that_stand_too_tall():
     g_sm = make_gem()
     g_sm.apply_scale(0.83 / ge.analyze_gem(g_sm).radius)
     fr = ge.analyze_gem(g_sm)
@@ -243,9 +245,11 @@ def test_retainer_zones_trims_small_castle_walls_below_raw_height():
     from OCP.gp import gp_Pnt
     cr = fr.table_h - fr.girdle_h
     gz = float(fr.center[2] + fr.girdle_h)
-    w = BRepPrimAPI_MakeBox(gp_Pnt(0.75, -0.2, gz - 0.3), gp_Pnt(1.15, 0.2, gz + 0.72 * cr)).Shape()
-    zones = npol._retainer_zones(npol._mesh(w), [fr])
+    wall = lambda top: npol._mesh(BRepPrimAPI_MakeBox(gp_Pnt(0.75, -0.2, gz - 0.3), gp_Pnt(1.15, 0.2, gz + top)).Shape())
+    zones = npol._retainer_zones(wall(1.4 * cr), [fr])
     assert zones and zones[0]["trim"] and zones[0]["target_h"] < zones[0]["cur_top"] - 0.02, zones
+    zones = npol._retainer_zones(wall(0.72 * cr), [fr])              # already below the table: keeps its height
+    assert zones and not zones[0]["trim"] and zones[0]["apex"] >= zones[0]["cur_top"], zones
 
 
 def test_surface_polish_reports_exact_band_voxels():
@@ -336,8 +340,8 @@ def test_static_meshes_protects_standalone_prongs_from_retainer_trim():
 
 
 def test_protect_meshes_keeps_prong_beside_a_retainer_wall_from_being_notched():
-    """The retainer-trim ring runs around a small stone and used to cut straight through a prong standing next to a
-    castle wall (the stem got a notch and the smoothing then sagged it). Prong parts passed as protect_meshes stay whole."""
+    """Reshaping a castle wall must not cut a prong part that grows out of it (the stem got a notch and the smoothing
+    then sagged it). Prong parts passed as protect_meshes stay whole."""
     from app import surface_polish as sp
     g = make_gem()
     g.apply_scale(0.83 / GIRDLE_R)
@@ -346,19 +350,19 @@ def test_protect_meshes_keeps_prong_beside_a_retainer_wall_from_being_notched():
     wall = trimesh.creation.box([0.45, 0.45, 1.2])
     wall.apply_translation([0.95, 0.0, gz + 0.25])             # flat-topped boxy wall in the ring, well above the cut height
     prong = trimesh.creation.cylinder(radius=0.17, height=1.2, sections=32)
-    prong.apply_translation([-0.4, 1.0, gz + 0.1])             # round prong, also inside the ring, top at gz + 0.7
+    prong.apply_translation([0.95, 0.05, gz + 0.6])             # round prong growing out of the wall, top at gz + 1.2
 
     def prong_top(mesh):
         v = np.asarray(mesh.vertices)
-        near = (np.hypot(v[:, 0] + 0.4, v[:, 1] - 1.0) < 0.12)
+        near = (np.hypot(v[:, 0] - 0.95, v[:, 1] - 0.05) < 0.12)
         return float(v[near, 2].max() - gz)
 
     kw = dict(voxel=0.05, sigma_mm=0.04, static_meshes=[wall], max_faces=40000)
     cut, st_cut = sp.unify_and_smooth([wall, prong], [fr], **kw)
     kept, st_kept = sp.unify_and_smooth([wall, prong], [fr], protect_meshes=[prong], **kw)
     assert st_cut["retainers_trimmed"] >= 1 and st_kept["retainers_trimmed"] >= 1, (st_cut, st_kept)
-    assert prong_top(cut) < 0.45, prong_top(cut)               # without protection the ring slices the prong down
-    assert prong_top(kept) > 0.62, prong_top(kept)             # with it the prong keeps its height (0.70)
+    assert len(kept.split()) == 1                              # a cut stem would leave the tip floating
+    assert prong_top(kept) > 1.1, prong_top(kept)              # with it the prong keeps its height (1.20)
 
 
 def test_tiled_isosurface_matches_single_tile_and_is_watertight():

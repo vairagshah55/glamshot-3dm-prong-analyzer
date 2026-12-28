@@ -61,6 +61,13 @@ def test_seams_stay_closed_between_the_fitted_points(fitted):
     assert info["gap_max_mm"] > 0.5 * worst                         # and the reported figure is that same gap
 
 
+def test_something_always_holds_the_surface_outside_its_border(fitted):
+    """Regression: guide points just outside a border were dropped completely, and the surface folded beside its corner."""
+    charts = fitted[2]["charts"]
+    assert any((~ch.real).any() for ch in charts)
+    assert all((ch.weight > 0).all() for ch in charts)
+
+
 def test_border_that_nearly_touches_itself_is_refused():
     t = np.linspace(0, 1, 30)
     a = np.stack([t, np.zeros(30)], 1)
@@ -109,3 +116,22 @@ def test_viewer_shows_subd_metal():
     m, native = parser.geometry_to_mesh(quads_to_subd(V, q), 1.0)
     assert native and isinstance(m, trimesh.Trimesh) and m.is_watertight
     assert abs(m.volume) == pytest.approx(2 * np.pi ** 2 * 4.0, rel=0.06)
+
+
+def test_corner_between_nearly_parallel_seams_is_opened():
+    """A needle-sharp corner made CAD programs leave the whole surface unfilled."""
+    g = trimesh.creation.box([8, 8, 0.2]).subdivide_to_size(0.4)
+    top = 0.1
+    on = sf._OnMesh(np.asarray(g.vertices), np.asarray(g.faces))
+    ends = [np.array([1.5, 1.35, top]), np.array([1.5, -1.35, top]), np.array([-2, 0, top])]
+    nodes = {-1: {"pos": np.array([0, 0, top])}, **{-2 - i: {"pos": e} for i, e in enumerate(ends)}}
+    x = np.linspace(0, 1.5, 40)[1:-1, None]
+    part = lambda sign: np.c_[x, sign * 0.6 * x ** 2, np.full_like(x, top)]         # side by side at first, then apart
+    curves = [{"nodes": (-1, -2), "pts": part(1)}, {"nodes": (-3, -1), "pts": part(-1)[::-1]},
+              {"nodes": (-1, -4), "pts": np.linspace(nodes[-1]["pos"], ends[2], 40)[1:-1]}]
+    assert sf.open_corners(curves, nodes, 0.08, on) == 1
+    angle, _ = sf._corners(curves)[-1]
+    assert angle > 20, angle
+    assert all(np.array_equal(nodes[-2 - i]["pos"], e) for i, e in enumerate(ends))
+    assert abs(nodes[-1]["pos"][2] - top) < 1e-6                                    # still on the metal
+    assert abs(nodes[-1]["pos"][0]) < 0.6                                           # a small slide, not a new layout

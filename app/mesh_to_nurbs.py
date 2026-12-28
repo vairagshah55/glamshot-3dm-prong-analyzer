@@ -1042,6 +1042,8 @@ def _large_face_brep(comp: trimesh.Trimesh):
     warn = []
     if max(m2n.max(), n2m.max()) > 0.08:
         warn.append(f"surface is up to {max(m2n.max(), n2m.max()):.3f} mm off the smoothed mesh in places")
+    if info["corner_min_deg"] < 12:
+        warn.append(f"a surface has a very thin corner ({info['corner_min_deg']:.0f} deg); some programs may not fill it")
     if info["tangled"]:
         warn.append(f"{info['tangled']} face edge(s) cross each other; later booleans may fail there")
     if info["turned"] > 20:

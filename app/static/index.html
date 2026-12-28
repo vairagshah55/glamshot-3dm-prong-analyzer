@@ -286,6 +286,7 @@ button:focus-visible{outline:2px solid var(--gold-500);outline-offset:2px}
 <label class="opt"><input type="checkbox" name="round_beads" value="true"> Dome the beads of micro settings</label>
 <label class="opt"><input type="checkbox" name="extend" value="true"> Extend short prongs up to the height</label>
 <label class="opt"><input type="checkbox" name="blend" value="true" checked> Merge &amp; polish all metal (fillets, bores, retainers, rims)</label>
+<label class="opt" style="margin-left:20px"><input type="checkbox" name="cut_seats" value="true" checked title="Removes the metal that fills the inside of the stones, leaving a seat that fits each stone. Needs Merge &amp; polish."> and cut a seat for every stone</label>
 <label class="opt"><input type="checkbox" name="join_metal" value="true"> Join all metal into one mesh</label>
 <label class="opt" style="margin-left:20px"><input type="checkbox" name="keep_prongs" value="true"> but keep prongs as separate objects</label>
 <label class="opt"><input type="checkbox" name="lay_flat" value="true"> Lay ring down as it rests on a table (Z = 0)</label>
@@ -770,19 +771,27 @@ function syncLayerHeights(){
   saveLayerValues();
 }
 // what was typed per stone group comes back the next time the same file is opened (kept in this browser only)
-function layerKey(){ const f = $("file").files[0]; return f ? "pt-layers:" + f.name : null; }
+// (a suggested value is marked data-auto and never stored: a stored one would hide later, better suggestions)
+function layerKey(){ const f = $("file").files[0]; return f ? "pt-layers2:" + f.name : null; }
 function saveLayerValues(){
   const k = layerKey(); if (!k) return;
   const d = {};
-  for (const i of $("layerHBox").querySelectorAll("input,select")) if (i.value !== "") d[i.className + i.dataset.layer] = i.value;
+  for (const i of $("layerHBox").querySelectorAll("input,select")) if (i.value !== "" && !i.dataset.auto) d[i.className + i.dataset.layer] = i.value;
   try { localStorage.setItem(k, JSON.stringify(d)); } catch(e){}
 }
 function savedLayerValues(){
-  try { return JSON.parse(localStorage.getItem(layerKey()) || "{}") || {}; } catch(e){ return {}; }
+  try {
+    const k = layerKey(), now = localStorage.getItem(k);
+    if (now) return JSON.parse(now) || {};
+    const old = JSON.parse(localStorage.getItem((k || "").replace("pt-layers2:", "pt-layers:")) || "{}") || {};
+    for (const n of Object.keys(old)) if (n.startsWith("lh")) delete old[n];   // older versions stored suggested heights as if typed
+    return old;
+  } catch(e){ return {}; }
 }
+const typed = e => { delete e.target.dataset.auto; syncLayerHeights(); };
 function buildLayerHeights(layers){
   const box = $("layerHBox"), keep = savedLayerValues();
-  for (const i of box.querySelectorAll("input,select")) keep[i.className + i.dataset.layer] = i.value;
+  for (const i of box.querySelectorAll("input,select")) if (!i.dataset.auto) keep[i.className + i.dataset.layer] = i.value;
   box.innerHTML = "";
   $("layerH").style.display = layers.length ? "block" : "none";
   for (const L of layers) {
@@ -790,14 +799,14 @@ function buildLayerHeights(layers){
     lab.className = "lg";
     inp.className = "lh"; inp.type = "number"; inp.min = -2; inp.max = 5; inp.step = 0.01; inp.placeholder = "same";
     inp.title = "Prong height for this stone group (mm)";
-    inp.dataset.layer = L; inp.value = keep["lh"+L] || ""; inp.oninput = syncLayerHeights;
+    inp.dataset.layer = L; inp.value = keep["lh"+L] || ""; inp.oninput = typed;
     const sc = document.createElement("input"), an = document.createElement("select");
     sc.className = "ls"; sc.type = "number"; sc.min = 50; sc.max = 200; sc.step = 0.1; sc.placeholder = "100";
-    sc.title = "Stone size in % of the size in the file"; sc.dataset.layer = L; sc.value = keep["ls"+L] || ""; sc.oninput = syncLayerHeights;
+    sc.title = "Stone size in % of the size in the file"; sc.dataset.layer = L; sc.value = keep["ls"+L] || ""; sc.oninput = typed;
     an.className = "la"; an.dataset.layer = L;
     an.add(new Option("seat fixed", "culet")); an.add(new Option("table fixed", "table"));
     an.title = "Seat fixed: the stone rests on the same seat and rises. Table fixed: the table stays level and the stone grows down.";
-    an.value = keep["la"+L] || "culet"; an.onchange = syncLayerHeights;
+    an.value = keep["la"+L] || "culet"; an.onchange = typed;
     const row = document.createElement("div"), nm = document.createElement("b");
     row.className = "row"; nm.textContent = L || "(no layer)";
     for (const [t, el] of [["Height (mm)", inp], ["Size (%)", sc], ["Stays fixed", an]]) {
@@ -951,7 +960,10 @@ $("useRec").onclick = () => { if(!ANA) return;
 $("preset").onclick = () => {
   const f = $("f");
   f.mode.value = "above_table"; f.prong_height_mm.value = 0.01; f.tip_roundness.value = 0.8; f.finish.value = "dome";
-  for (const n of ["round_beads","extend","blend","join_metal","keep_prongs","lay_flat","drop_curves","drop_loose"]) f[n].checked = true;
+  for (const n of ["round_beads","extend","blend","cut_seats","join_metal","keep_prongs","lay_flat","drop_curves","drop_loose"]) f[n].checked = true;
+  // suggested heights are measured from the girdle and would be far too tall above the table; typed ones stay
+  for (const i of $("layerHBox").querySelectorAll("input.lh")) if (i.dataset.auto) { i.value = ""; delete i.dataset.auto; }
+  syncLayerHeights();
   updateLive();
 };
 
@@ -967,11 +979,11 @@ function applySuggest(sg){
     const st = sg.stones[inp.dataset.layer]; if (!st) continue;
     const fresh = !inp.value && !saved["ls" + inp.dataset.layer];          // never overwrite what was typed
     const an = $("layerHBox").querySelector(`select.la[data-layer="${CSS.escape(inp.dataset.layer)}"]`);
-    if (fresh) { inp.value = st.scale; if (an) an.value = st.anchor; }
+    if (fresh) { inp.value = st.scale; inp.dataset.auto = "1"; if (an) { an.value = st.anchor; an.dataset.auto = "1"; } }
     const lh = $("layerHBox").querySelector(`input.lh[data-layer="${CSS.escape(inp.dataset.layer)}"]`);
     let htxt = "";
     if (st.height_mm != null && lh && !lh.value && !saved["lh" + inp.dataset.layer]) {
-      lh.value = st.height_mm;
+      lh.value = st.height_mm; lh.dataset.auto = "1";
       usedLayerHeights = true;
       htxt = `, height ${st.height_mm} mm above girdle`;
     }
@@ -1079,7 +1091,7 @@ $("f").onsubmit = async e => {
     if (rep.beads_rounded) extra += `Domed the beads around ${rep.beads_rounded} micro-set stone position(s).\n`;
     if (rep.extended) extra += `Extended ${rep.extended} part(s) with short tips up to the height.\n`;
     if (rep.smooth_metal) extra += rep.smooth_metal.error ? `Smooth unified metal failed (${rep.smooth_metal.error}).\n`
-      : `Smooth unified metal: merged ${rep.smooth_metal.fused} part(s) into 1 ${rep.smooth_metal.watertight ? "watertight " : ""}solid, ${rep.smooth_metal.bores_cleaned} bore overshoot(s) cut, ${rep.smooth_metal.retainers_trimmed} retainer(s) trimmed, ${rep.smooth_metal.gems_protected} stone(s) locked (voxel ${rep.smooth_metal.voxel_mm} mm, σ=${rep.smooth_metal.sigma_mm} mm, ${rep.smooth_metal.elapsed_s}s).\n`;
+      : `Smooth unified metal: merged ${rep.smooth_metal.fused} part(s) into 1 ${rep.smooth_metal.watertight ? "watertight " : ""}solid, ${rep.smooth_metal.bores_cleaned} bore overshoot(s) cut, ${rep.smooth_metal.castle_prongs_domed || 0} small band prong(s) domed, ${rep.smooth_metal.seats_cut || 0} stone seat(s) cut, ${rep.smooth_metal.gems_protected} stone(s) locked (voxel ${rep.smooth_metal.voxel_mm} mm, σ=${rep.smooth_metal.sigma_mm} mm, ${rep.smooth_metal.elapsed_s}s).\n`;
     if (rep.joined && !rep.smooth_metal) extra += rep.joined.error ? `Metal could not be joined (${rep.joined.error}); parts kept separate.\n`
       : `Joined ${rep.joined.parts} metal parts into one mesh in the file (${rep.joined.fused} fused, ${rep.joined.appended} added as they were)` +
         (rep.joined.prongs_kept ? `; ${rep.joined.prongs_kept} prongs kept separate.` : ".") +

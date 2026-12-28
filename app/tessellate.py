@@ -3,25 +3,30 @@
 rhino3dm Brep -> OpenCascade (OCP) shape -> BRepMesh -> trimesh. All open source (LGPL).
 """
 from __future__ import annotations
+import logging
 import numpy as np
 import trimesh
 import rhino3dm
 
 from OCP import collections as _C
-TColgp_Array2OfPnt, TColgp_Array1OfPnt = _C.Array2_gp_Pnt, _C.Array1_gp_Pnt
+TColgp_Array2OfPnt, TColgp_Array1OfPnt, TColgp_Array1OfPnt2d = _C.Array2_gp_Pnt, _C.Array1_gp_Pnt, _C.Array1_gp_Pnt2d
 TColStd_Array2OfReal, TColStd_Array1OfReal, TColStd_Array1OfInteger = _C.Array2_double, _C.Array1_double, _C.Array1_int
 from OCP.Geom import Geom_BSplineSurface, Geom_BSplineCurve
-from OCP.gp import gp_Pnt
+from OCP.Geom2d import Geom2d_BSplineCurve
+from OCP.gp import gp_Pnt, gp_Pnt2d, gp_Vec
 from OCP.BRep import BRep_Builder, BRep_Tool
 from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge, BRepBuilderAPI_MakeFace, BRepBuilderAPI_Sewing
 from OCP.ShapeFix import ShapeFix_Face
 from OCP.TopoDS import TopoDS_Face, TopoDS_Wire
-from OCP.TopAbs import TopAbs_FACE, TopAbs_REVERSED
+from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_REVERSED
 from OCP.TopExp import TopExp_Explorer
 from OCP.TopLoc import TopLoc_Location
 from OCP.BRepMesh import BRepMesh_IncrementalMesh
+from OCP.BRepTools import BRepTools
 from OCP.TopoDS import TopoDS
 from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeVertex
+
+log = logging.getLogger("prong.tessellate")
 
 
 def _knots(rh_knots, order, ncv):
@@ -84,6 +89,89 @@ def _make_curve(nc: rhino3dm.NurbsCurve):
     return Geom_BSplineCurve(poles, wts, _real1(k), _int1(m), nc.Order - 1)
 
 
+def _border(face):
+    """Every border edge of the face with its flat (u, v) curve and its parameters, one point about every 1/240 of length."""
+    out = []
+    exp = TopExp_Explorer(face, TopAbs_EDGE)
+    while exp.More():
+        e = TopoDS.Edge(exp.Current())
+        exp.Next()
+        flat = BRep_Tool.CurveOnSurface_s(e, face, 0.0, 1.0)
+        flat = flat[0] if isinstance(flat, tuple) else flat
+        if flat is None:
+            continue
+        a, b = BRep_Tool.Range_s(e)
+        t = np.linspace(a, b, int(np.clip((b - a) * 240, 16, 4000)))
+        out.append((e, t, np.array([[q.X(), q.Y()] for q in map(flat.Value, t)])))
+    return out
+
+
+def _crossings(uvs):
+    """Which steps of the border (counted over all its edges) cross another one."""
+    from .surface_fit import _crosses
+    a = np.concatenate([u[:-1] for u in uvs]) @ np.array([1, 1j])
+    b = np.concatenate([u[1:] for u in uvs]) @ np.array([1, 1j])
+    return _crosses(a, b, True)
+
+
+def _untangle(face, surf) -> bool:
+    """ShapeFix finds the flat border by closest points. Where a surface folds just outside its border, a point can land on
+    the wrong side of the fold: two borders then cross by a hundredth of a millimetre and the mesher drops the WHOLE
+    surface. The points around a crossing are found again, starting from their neighbours along the border.
+    True when the border was replaced (only ever by one with fewer crossings)."""
+    from scipy.interpolate import make_interp_spline
+    border = _border(face)
+    if len(border) < 2:
+        return False
+    hit = _crossings([uv for _, _, uv in border])
+    if not len(hit):
+        return False
+    fresh, first = [], 0
+    for e, t, uv in border:
+        doubt = np.zeros(len(uv), bool)
+        for j in hit[(hit >= first) & (hit < first + len(uv) - 1)] - first:
+            doubt[max(j - 8, 0):j + 10] = True
+        first += len(uv) - 1
+        doubt[[0, -1]] = False                                      # the corners are shared and stay
+        guess = np.stack([np.interp(t, t[~doubt], uv[~doubt, k]) for k in (0, 1)], 1)
+        curve = BRep_Tool.Curve_s(e, 0.0, 1.0)
+        curve = curve[0] if isinstance(curve, tuple) else curve
+        if curve is None:
+            return False
+        out, off = [], 0.0
+        for ti, (u, v) in zip(t, guess):
+            goal, p, du, dv = curve.Value(float(ti)), gp_Pnt(), gp_Vec(), gp_Vec()
+            for _ in range(6):
+                surf.D1(float(u), float(v), p, du, dv)
+                d = gp_Vec(p, goal)
+                a, b, c = du.Dot(du), du.Dot(dv), dv.Dot(dv)
+                det = a * c - b * b
+                if det < 1e-12:
+                    return False
+                su, sv = (c * d.Dot(du) - b * d.Dot(dv)) / det, (a * d.Dot(dv) - b * d.Dot(du)) / det
+                u, v = u + su, v + sv
+                if abs(su) + abs(sv) < 1e-10:
+                    break
+            out.append((u, v))
+            off = max(off, surf.Value(float(u), float(v)).Distance(goal))
+        out = np.array(out)
+        out[[0, -1]] = uv[[0, -1]]
+        if np.abs(out - guess).max() > 0.1 * max(np.ptp(uv, axis=0).max(), 1e-6):    # ran off to another part of the surface
+            return False
+        fresh.append((e, t, out, off))
+    if len(_crossings([f[2] for f in fresh])) >= len(hit):
+        return False
+    builder = BRep_Builder()
+    for e, t, uv, off in fresh:
+        sp = make_interp_spline(t, uv, k=3)
+        poles = TColgp_Array1OfPnt2d(1, len(sp.c))
+        for i, (u, v) in enumerate(sp.c):
+            poles.SetValue(i + 1, gp_Pnt2d(float(u), float(v)))
+        k, m = np.unique(sp.t, return_counts=True)
+        builder.UpdateEdge(e, Geom2d_BSplineCurve(poles, _real1(k), _int1(m), 3), face, max(1.5 * off, 1e-6))
+    return True
+
+
 def brep_to_shape(brep: rhino3dm.Brep):
     builder = BRep_Builder()
     edges = {}
@@ -125,6 +213,7 @@ def brep_to_shape(brep: rhino3dm.Brep):
                 fix.Add(wire)
         fix.Perform()
         f = fix.Face()
+        _untangle(f, surf)
         faces.append(f.Reversed() if face.OrientationIsReversed else f)
 
     sew = BRepBuilderAPI_Sewing(1e-3)
@@ -132,6 +221,22 @@ def brep_to_shape(brep: rhino3dm.Brep):
         sew.Add(f)
     sew.Perform()
     return sew.SewedShape()
+
+
+def _fill_lost(shape, deflection: float, angle: float) -> int:
+    """A surface the mesher gives up on would show as a hole. It is tried again on its own with other settings.
+    Returns how many are still missing."""
+    lost, exp = 0, TopExp_Explorer(shape, TopAbs_FACE)
+    while exp.More():
+        face = TopoDS.Face(exp.Current())
+        exp.Next()
+        for d, a in ((1, 1), (2, 1.7), (0.5, 0.7), (4, 2), (0.3, 1), (8, 2.5)):
+            if BRep_Tool.Triangulation_s(face, TopLoc_Location()) is not None:
+                break
+            BRepTools.Clean_s(face)
+            BRepMesh_IncrementalMesh(face, deflection * d, False, min(angle * a, 0.7), False)
+        lost += BRep_Tool.Triangulation_s(face, TopLoc_Location()) is None
+    return lost
 
 
 def _extract(shape) -> trimesh.Trimesh | None:
@@ -167,4 +272,7 @@ def tessellate(brep: rhino3dm.Brep, deflection: float = 0.01, angle: float = 0.3
     """Mesh in the Brep's own units. `deflection` is the max chord error in those units."""
     shape = brep_to_shape(brep)
     BRepMesh_IncrementalMesh(shape, deflection, False, angle, True)
+    lost = _fill_lost(shape, deflection, angle)
+    if lost:
+        log.warning("[tessellate] %d of %d surfaces could not be meshed and are missing from the picture", lost, len(brep.Faces))
     return _extract(shape)

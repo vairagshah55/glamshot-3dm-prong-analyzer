@@ -14,7 +14,7 @@ import vtk
 from scipy import ndimage
 from vtk.util import numpy_support as vn
 
-from . import extend as ext, nurbs_polish as npol, trimmer
+from . import castle, extend as ext, nurbs_polish as npol, seats, trimmer
 from .logging_setup import get_logger
 
 log = get_logger()
@@ -280,7 +280,7 @@ def _tile_compute(ab, ctx: dict | None = None) -> tuple | None:
     """One tile: canonical-grid occupancy with padding -> smooth -> canonical clamps -> flying-edges on core samples.
     Pass `ctx` directly for serial calls (thread-safe across concurrent FastAPI requests); worker processes pass None
     and read their own process-local `_TILE`.
-    Returns (vertices, faces, bore ids clamped, gem ids clamped) or None when the tile holds no surface."""
+    Returns (vertices, faces, bore ids clamped, gem ids clamped, seat ids cut) or None when the tile holds no surface."""
     a, b = (np.asarray(x, dtype=int) for x in ab)
     c = _TILE if ctx is None else ctx
     vx, P, lo = float(c["vx"]), int(c["P"]), c["lo"]
@@ -300,6 +300,7 @@ def _tile_compute(ab, ctx: dict | None = None) -> tuple | None:
     bore_hit = [i for i, bo in enumerate(c["bores"]) if _clamp_bores(sdf, [bo], lo, t_dims, vx, idx_origin=idx_orig)]
     gem_hit = [i for i, gm in enumerate(c["gems"]) if _clamp_gems(sdf, sdf_raw, [gm], lo, t_dims, vx, idx_origin=idx_orig, gem_pds=[c["gem_pds"][i]])]
     del sdf_raw
+    seat_hit = seats.cut_field(sdf, c["seat_cuts"], lo, vx, idx_origin=idx_orig) if c.get("seat_cuts") else []
     nx, ny, nz = (b - a) + 1
     core = np.ascontiguousarray(sdf[P:P + nz, P:P + ny, P:P + nx])
     del sdf
@@ -316,7 +317,7 @@ def _tile_compute(ab, ctx: dict | None = None) -> tuple | None:
     if not fe.GetOutput().GetNumberOfCells():
         return None
     m = _vtk_to_trimesh(fe.GetOutput())
-    return np.asarray(m.vertices, np.float64), np.asarray(m.faces, np.int64), bore_hit, gem_hit
+    return np.asarray(m.vertices, np.float64), np.asarray(m.faces, np.int64), bore_hit, gem_hit, seat_hit
 
 
 def _tile_workers(P: int, n_t: int) -> int:
@@ -333,7 +334,7 @@ def _tile_workers(P: int, n_t: int) -> int:
 
 def _tiled_isosurface(raw: trimesh.Trimesh, lo: np.ndarray, hi: np.ndarray, vx: float, sigma_mm: float,
                       groove_sigma_mm: float, bores: list, gem_meshes: list | None, tile_mm: float = 4.0,
-                      clip_mm: float = 0.35, workers: int | None = None) -> tuple[vtk.vtkPolyData, dict]:
+                      clip_mm: float = 0.35, workers: int | None = None, seat_cuts: list | None = None) -> tuple[vtk.vtkPolyData, dict]:
     """Zero level set of the smoothed signed-distance field of `raw` on ONE global lattice of spacing `vx`, built tile
     by tile so a very fine voxel (0.02 mm) fits in memory, tiles with no metal surface cost nothing, and tiles run in
     parallel worker processes when memory allows.
@@ -367,7 +368,7 @@ def _tiled_isosurface(raw: trimesh.Trimesh, lo: np.ndarray, hi: np.ndarray, vx: 
                     jobs.append((a, b))
                 else:
                     skipped += 1
-    prm = dict(vx=vx, P=P, lo=lo, sigma=sigma_mm, groove=groove_sigma_mm, clip=clip_mm)
+    prm = dict(vx=vx, P=P, lo=lo, sigma=sigma_mm, groove=groove_sigma_mm, clip=clip_mm, seat_cuts=seat_cuts or [])
     gems = [g for g in (gem_meshes or [])]
     w = _tile_workers(P, n_t) if workers is None else int(workers)
     w = max(1, min(w, len(jobs)))
@@ -398,7 +399,8 @@ def _tiled_isosurface(raw: trimesh.Trimesh, lo: np.ndarray, hi: np.ndarray, vx: 
         out_pd = cl.GetOutput()
     return out_pd, {"tiles": len(pieces), "tiles_skipped": skipped + len(results) - len(pieces), "workers": w,
                             "bores_clamped": len({i for p in pieces for i in p[2]}),
-                            "gems_clamped": len({i for p in pieces for i in p[3]})}
+                            "gems_clamped": len({i for p in pieces for i in p[3]}),
+                            "seats_cut": len({i for p in pieces for i in p[4]})}
 
 
 def _edge_topology(m: trimesh.Trimesh) -> tuple[int, int]:
@@ -495,13 +497,19 @@ def unify_and_smooth(
     drop_thin_strands: bool = False,
     protect_meshes: list[trimesh.Trimesh] | None = None,
     tile_mm: float | None = None,
+    retainer_heights: list | None = None,
+    cut_seats: bool = False,
 ) -> tuple[trimesh.Trimesh, dict]:
     """Merge all metal -> remove overshoots (bores & excess boxy retainers) -> SDF smooth joins/edges/walls
     -> clamp bores & gems -> extract watertight smooth mesh with volume-preserving WindowedSinc polish.
 
-    protect_meshes: closed prong solids that the retainer-trim ring must never cut. The ring is built around a small
-    stone and can pass straight through a prong standing next to a castle wall (it notches the stem, and the smoothing
-    then sags it). Bore cuts are NOT protected: prong metal poking into a bore is still removed.
+    retainer_heights: per stone, the wanted height (mm above the girdle) of the small prongs cut from the band around it,
+    or None for castle.castle_height(). Those prongs get one dome each (see app/castle.py).
+
+    cut_seats: take the shape of every stone out of the metal (see app/seats.py), after the smoothing.
+
+    protect_meshes: closed prong solids that reshaping those small prongs must never cut (a prong can stand right next to
+    a castle wall; notching its stem makes the smoothing sag it). Bore cuts are NOT protected: prong metal poking into a bore is still removed.
 
     tile_mm: when set, the smoothing field is built tile by tile (see _tiled_isosurface) at exactly `voxel`, with no
     voxel-count cap. Use voxel=0.02 for clean thin-plate rims. None keeps the single-grid path (voxel auto-coarsened)."""
@@ -527,7 +535,7 @@ def unify_and_smooth(
     # Stage 2: Overshoot removal / surface adaptation FIRST (before rounding & smoothing!)
     t1 = time.time()
     bores = npol.detect_bores(raw, gem_frames) if gem_frames else []
-    cuts, ret_cuts = [], []
+    cuts = []
     for b in bores:
         if not b["has_intrusion"]:
             continue
@@ -539,7 +547,8 @@ def unify_and_smooth(
         R = trimmer._rotation_z_to(b["normal"])
         origin = b["center"] + b["normal"] * (b["girdle_h"] + b["h_bot"])
         cuts.append(cyl.transform(np.hstack([R, origin.reshape(3, 1)])))
-    ret_trimmed = 0
+    ret_trimmed = ret_domed = 0
+    tool = tips = None
     if trim_retainers and gem_frames:
         # Inspect ONLY STATIC bodies when `static_meshes` is passed (even if empty `[]`!) so standalone
         # round/shared prongs (e.g. eternity bands) are never mistaken for flat boxy castle walls and chopped down.
@@ -548,21 +557,23 @@ def unify_and_smooth(
             ret_src = trimesh.util.concatenate(valid_st) if valid_st else None
         else:
             ret_src = raw
-        rzones = npol._retainer_zones(ret_src, gem_frames) if (ret_src is not None and len(ret_src.faces)) else []
-        for z in rzones:
-            if not z["trim"]:
-                continue
-            outer = m3d.Manifold.cylinder(0.9, float(1.50 * z["radius"]), float(1.50 * z["radius"]), 48)
-            inner = m3d.Manifold.cylinder(0.95, float(0.85 * z["radius"]), float(0.85 * z["radius"]), 48)
-            ring = outer - inner
-            R = trimmer._rotation_z_to(z["normal"])
-            base = z["center"] + z["normal"] * (z["girdle_h"] + z["target_h"])
-            ret_cuts.append(ring.transform(np.hstack([R, base.reshape(3, 1)])))
-            ret_trimmed += 1
+        rzones = npol._retainer_zones(ret_src, gem_frames, retainer_heights) if (ret_src is not None and len(ret_src.faces)) else []
+        rzones = [z for z in rzones if z["small"] or z["trim"]]
+        body = fused
+        if rzones and static_meshes is not None:           # look for castle prongs in the bodies only, not in the prong parts
+            closed = []
+            for m in valid_st:
+                try:
+                    closed.append(ext._solid(m))
+                except Exception:
+                    log.warning("[surface_polish] an open body part could not be checked for castle prongs")
+            body = m3d.Manifold.batch_boolean(closed, m3d.OpType.Add) if closed else None
+        if rzones and body is not None:
+            tool, tips, ret_domed = castle.dome_tools(body, rzones, gem_frames, sigma_mm)
+            ret_trimmed = len(rzones) if tool is not None else 0
     bores_cut = len(cuts)
     unprotected_prongs = 0
-    if ret_cuts:
-        ret_tool = m3d.Manifold.batch_boolean(ret_cuts, m3d.OpType.Add)
+    if tool is not None:
         keep = []
         for pi, pm in enumerate(protect_meshes or []):
             try:
@@ -572,13 +583,24 @@ def unify_and_smooth(
                 unprotected_prongs += 1
                 log.warning("[surface_polish] prong #%d could not be protected from retainer trim: %s", pi, e)
         if keep:
-            ret_tool = ret_tool - (m3d.Manifold.batch_boolean(keep, m3d.OpType.Add) if len(keep) > 1 else keep[0])
-        cuts.append(ret_tool)
+            tool = tool - (m3d.Manifold.batch_boolean(keep, m3d.OpType.Add) if len(keep) > 1 else keep[0])
+        fused = fused - tool
+        if tips is not None:
+            fused = fused + tips                       # bores are cut afterwards, so a dome can never close one
+        raw = ext._drop_voids(trimmer._from_manifold(fused))
     if cuts:
         fused = fused - m3d.Manifold.batch_boolean(cuts, m3d.OpType.Add)
         raw = ext._drop_voids(trimmer._from_manifold(fused))
-    log.info("[surface_polish] 2/5 overshoot cleanup in %.2fs | bores=%d cut=%d retainers_trimmed=%d unprotected_prongs=%d",
-             time.time() - t1, len(bores), bores_cut, ret_trimmed, unprotected_prongs)
+    seat_stats = {"seats_cut": 0, "seats_skipped": 0}
+    seat_cuts = []
+    if cut_seats and gem_meshes:
+        try:
+            seat_cuts, seat_stats = seats.plan(fused, gem_meshes)
+        except Exception as e:
+            log.warning("[surface_polish] stone seats were not cut: %s", e)
+            seat_stats = {"seats_cut": 0, "seats_skipped": len(gem_meshes)}
+    log.info("[surface_polish] 2/5 overshoot cleanup in %.2fs | bores=%d cut=%d retainers=%d (prongs domed %d) seats_cut=%d unprotected_prongs=%d",
+             time.time() - t1, len(bores), bores_cut, ret_trimmed, ret_domed, seat_stats["seats_cut"], unprotected_prongs)
 
     # Stage 3: High-res exact narrow-band SDF + Gaussian curvature smoothing
     t2 = time.time()
@@ -586,8 +608,11 @@ def unify_and_smooth(
     lo, hi = raw.bounds[0] - pad, raw.bounds[1] + pad
     if tile_mm:
         vx = float(voxel)
-        iso_poly, tstat = _tiled_isosurface(raw, lo, hi, vx, sigma_mm, 0.022, bores, gem_meshes, tile_mm=float(tile_mm))
+        iso_poly, tstat = _tiled_isosurface(raw, lo, hi, vx, sigma_mm, 0.022, bores, gem_meshes, tile_mm=float(tile_mm),
+                                             seat_cuts=seat_cuts)
         exact_vox, bores_clamped, gems_clamped = 0, tstat["bores_clamped"], tstat["gems_clamped"]
+        if seat_cuts:
+            seat_stats["seats_cut"] = tstat["seats_cut"]
         log.info("[surface_polish] 3/5 tiled SDF smooth in %.2fs | voxel=%.4fmm tiles=%d (skipped %d) workers=%d sigma=%.3fmm bores_clamped=%d gems_clamped=%d",
                  time.time() - t2, vx, tstat["tiles"], tstat["tiles_skipped"], tstat["workers"], sigma_mm, bores_clamped, gems_clamped)
         t3 = time.time()
@@ -610,6 +635,8 @@ def unify_and_smooth(
         bores_clamped = _clamp_bores(sdf, bores, lo, dims, vx) if bores else 0
         gems_clamped = _clamp_gems(sdf, sdf_raw, gem_meshes, lo, dims, vx) if gem_meshes else 0
         del sdf_raw
+        if seat_cuts:
+            seat_stats["seats_cut"] = len(seats.cut_field(sdf, seat_cuts, lo, vx))
         log.info("[surface_polish] 3/5 exact-SDF groove-preserving smooth in %.2fs | voxel=%.4fmm dims=%s band=%.2fmm (%d vox) sigma=%.3fmm bores_clamped=%d gems_clamped=%d",
                  time.time() - t2, vx, dims.tolist(), band_mm, exact_vox, sigma_mm, bores_clamped, gems_clamped)
 
@@ -653,6 +680,8 @@ def unify_and_smooth(
     out_m.remove_unreferenced_vertices()
     _ensure_outward(out_m)
     out_m = ext._drop_voids(out_m)
+    if seat_cuts:
+        out_m = seats.drop_chips(out_m)
     repaired = False
     if not out_m.is_watertight:
         before = len(out_m.faces)
@@ -677,6 +706,8 @@ def unify_and_smooth(
         "bores_detected": len(bores),
         "bores_cleaned": bores_cut,
         "retainers_trimmed": ret_trimmed,
+        "castle_prongs_domed": ret_domed,
+        **seat_stats,
         "unprotected_prongs": unprotected_prongs,
         "gems_protected": gems_clamped,
         "voxel_mm": vx,

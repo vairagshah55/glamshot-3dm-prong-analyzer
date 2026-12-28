@@ -68,6 +68,8 @@ def _suggest(model, parts, ana) -> dict:
     why["extend"] = f"{len(short)} prong(s) end below the recommended height" if short else ("micro beads may be short" if micro else "all prongs reach the height")
     boxes["blend"] = len(metal) > 1
     why["blend"] = "merges all metal and smooths seams, bores, retainers, and rims" if len(metal) > 1 else "single metal body"
+    boxes["cut_seats"] = bool(gems) and len(metal) > 1
+    why["cut_seats"] = "cuts a seat in the metal for every stone" if gems else "no stones found"
     boxes["join_metal"] = len(metal) > 1
     why["join_metal"] = f"{len(metal)} metal parts"
     boxes["keep_prongs"] = bool(prongs) and len(metal) > 1

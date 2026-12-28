@@ -487,6 +487,58 @@ def _seam_line(P, spacing, rounds, on_mesh, slack: float = 0.01):
     return L
 
 
+def _corners(curves, reach: float = 0.1):
+    """Sharpest angle between two seams at every corner, in degrees: {node: (angle, [(curve, starts here), ...])}."""
+    ends: dict = {}
+    for i, c in enumerate(curves):
+        for n, first in zip(c["nodes"], (True, False)):
+            if n is not None:
+                ends.setdefault(n, []).append((i, first))
+    out = {}
+    for n, at in ends.items():
+        d = []
+        for i, first in at:
+            L = curves[i]["line"] if first else curves[i]["line"][::-1]
+            s = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(L, axis=0), axis=1))]
+            v = np.array([np.interp(min(reach, 0.5 * s[-1]), s, L[:, k]) for k in range(3)]) - L[0]
+            d.append(v / max(np.linalg.norm(v), 1e-12))
+        a = [np.degrees(np.arccos(np.clip(d[p] @ d[q], -1, 1))) for p in range(len(d)) for q in range(p)]
+        out[n] = (float(min(a, default=180.0)), at)
+    return out
+
+
+def open_corners(curves, nodes, spacing: float, on_mesh, sharp: float = 30.0, rounds: int = 120) -> int:
+    """Where two seams leave a corner almost side by side, let the corner slide until they part properly. The sliver
+    between such seams makes CAD programs fail to fill the whole surface. A corner only slides a little: seams that stay side by
+    side for a long way are reported (corner_min_deg), not bent. Returns the number of corners moved."""
+    for c in curves:
+        P = np.vstack([nodes[c["nodes"][0]]["pos"], c["pts"].reshape(-1, 3), nodes[c["nodes"][1]]["pos"]])
+        c["line"] = _smooth_polyline(P, spacing, 6, on_mesh)
+    moved = 0
+    for n, (angle, at) in _corners(curves).items():
+        if angle >= sharp or len(at) != 3 or len({i for i, _ in at}) != 3:
+            continue
+        L = [(curves[i]["line"] if first else curves[i]["line"][::-1]).copy() for i, first in at]
+        for k in range(rounds):
+            mid = np.mean([l[1] for l in L], axis=0)
+            for l in L:
+                l[1:-1] += 0.25 * (l[:-2] + l[2:] - 2 * l[1:-1])
+                l[0] += 0.5 * (mid - l[0])
+            if k % 6 == 5 or k == rounds - 1:
+                for l in L:
+                    l[:-1] = on_mesh(l[:-1])[1]
+            if k % 40 == 39:
+                now = [{"nodes": (n, None), "line": l} for l in L]
+                if _corners(now)[n][0] >= sharp:
+                    break
+        nodes[n]["pos"] = L[0][0].copy()
+        for (i, first), l in zip(at, L):
+            curves[i]["line"] = l if first else l[::-1]
+            curves[i]["pts"] = curves[i]["line"][1:-1].copy()
+        moved += 1
+    return moved
+
+
 def _between(x, m: int):
     """Every step of x cut into m equal parts."""
     return np.r_[(x[:-1, None] + np.diff(x)[:, None] * np.arange(m) / m).ravel(), x[-1]]
@@ -650,11 +702,13 @@ class Chart:
             return self
         self._fitted = key
         self.D_uv, self.D, self.weight, self.real = self._samples()
+        full = self.weight
         cuts = [np.linspace(0, s, max(1, int(np.ceil(s / (coarse * self.scale)))) + 1) for s in self.size]
         for step in range(8):
             self._solve(cuts, smooth)
-            if step >= 2:                                           # overlap points that still disagree are not wanted
-                self.weight = np.where(~self.real & (self.err > 0.02), 0.0, self.weight)
+            if step >= 2:                                           # overlap points that still disagree hardly count, but
+                # they are never dropped: with nothing outside to hold on to, a surface can fold right beside its corner
+                self.weight = np.where(~self.real & (self.err > 0.02), np.minimum(self.weight, 0.02 * full), self.weight)
             bad = (self.err > tol) & (self.real | (self.weight > 0.5))
             if not bad.any():
                 break
@@ -810,6 +864,7 @@ class _Planner:
             self.lab = lab
             K = int(lab.max()) + 1
             curves, nodes = seam_network(V, F, lab, self.X)
+            opened = open_corners(curves, nodes, spacing, on_mesh)
             L = lab[F]
             loops = [_loops_of(k, curves) for k in range(K)]
             charts, todo = [None] * K, set(range(K))
@@ -835,7 +890,8 @@ class _Planner:
                     charts[k] = ch
                 todo = {k for k in range(K) if charts[k] is None}
                 if not todo:
-                    log.info("[surface-fit] %d regions, %d seam curves, after %d round(s) of splitting", K, len(curves), attempt)
+                    log.info("[surface-fit] %d regions, %d seam curves, after %d round(s) of splitting; %d sharp corner(s) opened, sharpest now %.0f deg",
+                             K, len(curves), attempt, opened, min(a for a, _ in _corners(curves).values()))
                     for ch in charts:
                         P = np.vstack([curves[i]["dense"] for i in ch.line_uv])
                         ch.border = ch.locate(P), P
@@ -1073,5 +1129,6 @@ def fit_brep(V: np.ndarray, F: np.ndarray, limit: float = 3.0, tol: float = 0.00
     lines = np.vstack([np.stack([c["Q"][:-1], c["Q"][1:]], 1) for c in curves])
     info = {"faces": len(charts), "edges": len(curves), "seam_mm": float(np.linalg.norm(lines[:, 1] - lines[:, 0], axis=1).sum()),
             "control_points": int(sum(c.n[0] * c.n[1] for c in charts)), "gap_max_mm": max(c["gap"] for c in curves), "angles": ang, "seam_lines": lines,
-            "verts": W, "m2n": np.concatenate(err), "n2m": n2m, "turned": turned, "tangled": tangled}
+            "verts": W, "m2n": np.concatenate(err), "n2m": n2m, "turned": turned, "tangled": tangled,
+            "corner_min_deg": min(a for a, _ in _corners(curves).values())}
     return brep, info

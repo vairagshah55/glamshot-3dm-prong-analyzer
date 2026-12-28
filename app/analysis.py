@@ -8,7 +8,7 @@ import numpy as np
 import trimesh
 from scipy.spatial import ConvexHull
 
-from . import geometry_engine as ge
+from . import castle, geometry_engine as ge
 
 
 def _tip_shape(mesh: trimesh.Trimesh, n: np.ndarray):
@@ -74,8 +74,8 @@ def analyze(parts) -> dict:
     # Per-layer recommendations using geometric prong ownership:
     # - Stone layers with standalone PRONG tips sitting directly over their crowns get ~1.02 * crown_h
     #   (+2% above table — holds stones cleanly with full rounded domes without looking overly tall).
-    # - Stone layers held only by STATIC castle/retainer walls get capped ~0.52 * crown_h (min 0.14 mm)
-    #   so boxy diamond walls stay sleek and are never stretched upward.
+    # - Small stones held only by prongs cut from the band (STATIC castle walls) get castle.castle_height():
+    #   just under the table, each prong domed.
     by_layer = {}
     for f, lyr in zip(frames, frame_layers):
         by_layer.setdefault(lyr, []).append((f, len(by_layer.get(lyr, []))))
@@ -100,7 +100,7 @@ def analyze(parts) -> dict:
             mc = float(np.median([x.table_h - x.girdle_h for x in fl]))
             has_pr = sum(1 for x in fl if _gem_has_standalone_prong(x)) >= max(1, len(fl) // 2)
             if len(by_layer) > 1 or (has_pr and float(np.median([x.radius for x in fl])) < 1.1):
-                rec_layer_heights[k] = round(mc * 1.02, 2) if has_pr else round(max(0.14, 0.52 * mc), 2)
+                rec_layer_heights[k] = round(mc * 1.02, 2) if has_pr else round(castle.castle_height(mc), 2)
     avg_round = float(rd.mean()) if len(rd) else None
     # Keep trimmed domes plump and rounded even when the input prongs were already rounded.
     rec_round = 0.8 if (avg_round is not None and avg_round >= 0.6) else 0.75
