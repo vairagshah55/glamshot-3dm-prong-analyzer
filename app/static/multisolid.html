@@ -1,0 +1,294 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Multi-solid finishing</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Syne:wght@700;800&display=swap" rel="stylesheet">
+<style>
+:root{--navy:#0B1D33;--navy9:#050D17;--gold:#C5A377;--gold2:#e9d9c0;--line:#e4e2dc;--dim:#66758a;--bg:#f5f3ee}
+*{box-sizing:border-box}
+body{font:14px/1.45 Inter,system-ui,sans-serif;margin:0;color:var(--navy);background:var(--bg)}
+header{display:flex;align-items:center;gap:14px;padding:0 24px;height:56px;background:linear-gradient(90deg,var(--navy9),var(--navy));color:#9fb0c4}
+header b{font:800 18px Syne,sans-serif;letter-spacing:.14em;text-transform:uppercase;color:var(--gold)}
+header a{margin-left:auto;color:var(--gold);font-size:13px;text-decoration:none}
+main{display:grid;grid-template-columns:400px minmax(0,1fr);gap:14px;padding:14px;height:calc(100vh - 56px)}
+#left{background:#fff;border:1px solid var(--line);border-radius:12px;overflow:auto;padding:14px 16px}
+h2{font-size:14px;margin:18px 0 6px;display:flex;gap:8px;align-items:center}h2:first-child{margin-top:0}
+h2 i{font-style:normal;width:22px;height:22px;border-radius:50%;background:var(--navy);color:var(--gold);display:grid;place-items:center;font-size:12px}
+p{margin:4px 0 8px;color:var(--dim);font-size:13px}
+input,select,textarea,button{font:inherit}
+input[type=text],input[type=password],textarea,select,input[type=number]{border:1px solid #cfcabf;border-radius:7px;padding:6px 8px;background:#fff;color:var(--navy)}
+textarea{width:100%;min-height:54px;resize:vertical}
+button{border:0;border-radius:8px;padding:9px 14px;background:var(--navy);color:#fff;font-weight:600;cursor:pointer}
+button.sec{background:#fff;color:var(--navy);border:1px solid #cfcabf;font-weight:500}
+button:disabled{opacity:.45;cursor:default}
+button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-visible,a:focus-visible{outline:2px solid var(--gold);outline-offset:2px}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:6px 0}
+.row label{color:var(--navy)}
+#go{width:100%;padding:12px;font-size:15px;background:var(--gold);color:var(--navy9)}
+#dl{display:none;margin-top:10px;text-align:center;background:#0a6b35;color:#fff;padding:11px;border-radius:8px;text-decoration:none;font-weight:600}
+#step2{margin-top:16px}
+#parts{border:1px solid var(--line);border-radius:8px;overflow:hidden}
+.grp{border-bottom:1px solid var(--line)}.grp:last-child{border:0}
+.gh{display:grid;grid-template-columns:14px 1fr auto;gap:8px;align-items:center;padding:7px 9px;background:#faf8f4;cursor:pointer;border:0;width:100%;text-align:left;color:var(--navy);border-radius:0;font-weight:600}
+.dot{width:12px;height:12px;border-radius:50%}
+.pl{display:none}.grp.open .pl{display:block}
+.pr{display:grid;grid-template-columns:44px 1fr 66px;gap:6px;align-items:center;padding:5px 9px;border-top:1px solid #f0ede6;font-size:13px}
+.pr:hover{background:#fbf7ef}.pr.sel{background:#f6ead6}.pr.chg{box-shadow:inset 3px 0 0 #1f77d0}
+.pr b{cursor:pointer}.pr select{padding:3px 4px;font-size:12.5px;width:100%}.pr input{padding:3px 5px;font-size:12.5px;width:100%}
+.pr small{grid-column:2/4;color:var(--dim);font-size:12px;margin-top:-3px}
+#bar{height:8px;border-radius:4px;background:#e8e4da;overflow:hidden;margin:10px 0 4px;display:none}#bar i{display:block;height:100%;width:0;background:var(--navy);transition:width .4s}
+#msg{font-size:13px;white-space:pre-line}#msg.err{color:#a3261c}
+#sum{background:#f2f7f2;border:1px solid #cfe3d2;border-radius:8px;padding:10px 12px;font-size:13px;display:none;margin-top:10px}#sum ul{margin:6px 0 0;padding-left:18px}
+#ai{border:1px dashed #cdb890;border-radius:8px;padding:10px 12px;background:#fdfaf4}
+#aimsg{font-size:13px;color:var(--navy);margin-top:6px}
+#right{display:grid;grid-template-rows:auto minmax(0,1fr);gap:10px;min-width:0}
+#tools{display:flex;gap:8px;flex-wrap:wrap;align-items:center}#tools button{padding:7px 12px;font-size:13px}#tools button.on{background:var(--gold2);border-color:var(--gold)}
+#views{display:grid;grid-template-columns:1fr 1fr;gap:12px;min-height:0}#views.one{grid-template-columns:1fr}#views.one #p2{display:none}
+.pane{background:#fff;border:1px solid var(--line);border-radius:12px;overflow:hidden;display:flex;flex-direction:column;min-height:0;min-width:0}
+.pane h3{margin:0;padding:8px 12px;font-size:13px;border-bottom:1px solid var(--line)}
+.cv{flex:1;position:relative;min-height:0;background:radial-gradient(circle at 50% 38%,#fff 0%,#eef0f4 55%,#d5d9e1 100%)}
+.cv canvas{position:absolute;inset:0;width:100%;height:100%}
+.ph{position:absolute;inset:0;display:grid;place-items:center;color:#8a94a3;text-align:center;padding:20px}
+#tip{font-size:13px;color:var(--dim)}
+@media(max-width:980px){main{grid-template-columns:1fr;height:auto}#views{grid-template-columns:1fr}.cv{height:60vh;flex:none}}
+@media(prefers-reduced-motion:reduce){#bar i{transition:none}}
+</style></head><body>
+<header><b>GlamShot</b><span>Multi-solid finishing</span><a href="/">Back to the prong trimmer</a></header>
+<main>
+<div id="left">
+  <h2><i>1</i>Open the ring</h2>
+  <p>Every part stays its own solid with its original surfaces. Prongs are lowered, and the sharp edges that show are rounded.</p>
+  <input type="file" id="file" accept=".3dm" aria-label="Ring file (.3dm)">
+  <div id="step2" hidden>
+    <h2><i>2</i>Check the plan</h2>
+    <p>The program worked out what each part is. Click a part in the picture or open a group to correct it. You can also leave it as it is.</p>
+    <div class="row"><label for="edge">Edge softness</label><input type="range" id="edge" min="0.04" max="0.25" step="0.01" value="0.12" style="flex:1"><span id="edgeV">0.12 mm</span></div>
+    <div id="stones"></div>
+    <div id="parts"></div>
+    <h2 style="font-size:13px">AI helper (optional)</h2>
+    <div id="ai">
+      <textarea id="wish" placeholder="Tell it in your own words, for example: prongs a bit lower, keep the inside of the band sharp"></textarea>
+      <div class="row" id="keyRow" hidden><input type="password" id="key" placeholder="Gemini API key (used once, not stored)" style="flex:1" autocomplete="off"></div>
+      <div class="row"><button class="sec" id="ask">Ask the AI helper</button></div>
+      <p style="margin:0">Sends four pictures of the ring with part numbers and a table of sizes to Google Gemini. The file and its name are not sent.</p>
+      <div id="aimsg" role="status"></div>
+    </div>
+    <h2><i>3</i>Make the file</h2>
+    <div class="row"><label for="ver">Save for</label><select id="ver"><option value="5">Rhino 5 and newer</option><option value="6">Rhino 6 and newer</option><option value="7">Rhino 7 and newer</option></select>
+      <label title="Takes the shape of every stone out of the metal that reaches into it"><input type="checkbox" id="seats" checked> cut stone seats</label><label><input type="checkbox" id="flat"> lay flat</label><label><input type="checkbox" id="nocur"> remove loose curves</label></div>
+    <button id="go">Make the multi-solid file</button>
+    <div id="bar"><i></i></div>
+  </div>
+  <div id="msg" role="status" style="margin-top:8px"></div>
+  <a id="dl" href="#">Download the multi-solid file</a>
+  <div id="sum"></div>
+</div>
+<div id="right">
+  <div id="tools">
+    <button class="sec" id="fit">Fit all</button>
+    <button class="sec on" id="col" aria-pressed="true">Colour by role</button>
+    <button class="sec" id="lin" aria-pressed="false">Part edges</button>
+    <button class="sec" id="apart" aria-pressed="false">Pull parts apart</button>
+    <button class="sec on" id="gem" aria-pressed="true">Stones</button>
+    <span id="tip">Turn: drag. Zoom: wheel. Click a part to select it.</span>
+  </div>
+  <div id="views" class="one">
+    <div class="pane"><h3>Original</h3><div class="cv" id="v1"><div class="ph">Open a .3dm file to see the ring</div></div></div>
+    <div class="pane" id="p2"><h3>Finished, every part a separate solid</h3><div class="cv" id="v2"></div></div>
+  </div>
+</div>
+</main>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}</script>
+<script type="module">
+import * as THREE from "three";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
+import { toCreasedNormals } from "three/addons/utils/BufferGeometryUtils.js";
+const $ = id => document.getElementById(id);
+const ROLES = {prong:["Prongs","#d9822b","a post that holds a stone: gets lowered, round tip"], holder:["Stone holders","#2b7bba","cup under one stone: rims rounded"],
+  row:["Stone rows","#7a4fb5","bar with small stones: its little prongs are rounded"], band:["Band parts","#c5a377","rails and shank: edges that show are rounded"],
+  strut:["Connectors","#3a9d7c","small links between parts"], keep:["Left as they are","#8b93a0","size tag, lettering, anything to keep exactly"]};
+let JOB = null, PLAN = null, OBJ = new Map(), SEL = null, CHANGED = new Set(), COLOR = true, EDGE = false, GEMS = true, APART = 0, GEN = 0;
+const views = {}; window.__views = views;
+const decode = (s, T) => { const b = atob(s), u = new Uint8Array(b.length); for (let i = 0; i < b.length; i++) u[i] = b.charCodeAt(i); return new T(u.buffer); };
+const esc = s => String(s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+
+// ---- 3D ---------------------------------------------------------------------------------------------------------
+function geometry(o, gem){
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.BufferAttribute(decode(o.v, Float32Array), 3));
+  g.setIndex(new THREE.BufferAttribute(decode(o.f, Uint32Array), 1));
+  if (o.n) { g.setAttribute("normal", new THREE.BufferAttribute(decode(o.n, Float32Array), 3)); return g; }   // the CAD surfaces' own normals
+  if (gem) { const n = g.toNonIndexed(); n.computeVertexNormals(); return n; }
+  return toCreasedNormals(g, 35 * Math.PI / 180);
+}
+function makeView(host){
+  host.innerHTML = "";
+  const r = new THREE.WebGLRenderer({antialias:true, alpha:true, preserveDrawingBuffer:true}); r.setPixelRatio(Math.min(Math.max(devicePixelRatio, 1.5), 3)); host.appendChild(r.domElement);
+  const scene = new THREE.Scene(), cam = new THREE.PerspectiveCamera(30, 1, 0.01, 5000); cam.up.set(0, 0, 1);
+  const pm = new THREE.PMREMGenerator(r); const room = new RoomEnvironment(); room.rotation.x = Math.PI / 2; scene.environment = pm.fromScene(room, 0.03).texture;   // lamps above the ring: up is z here
+  pm.dispose();
+  const key = new THREE.DirectionalLight(0xffffff, 1.1); scene.add(key, key.target); scene.add(new THREE.HemisphereLight(0xffffff, 0x888899, 0.5));
+  const c = new OrbitControls(cam, r.domElement); c.enableDamping = true; c.dampingFactor = 0.14; c.zoomToCursor = true; c.screenSpacePanning = true;
+  const v = {r, scene, cam, c, key, host, group:null, dirty:true};
+  const size = () => { const w = host.clientWidth, h = host.clientHeight; if (!w || !h) return; r.setSize(w, h, false); cam.aspect = w / h; cam.updateProjectionMatrix(); v.dirty = true; };
+  new ResizeObserver(size).observe(host); size();
+  let down = null;
+  r.domElement.addEventListener("pointerdown", e => down = [e.clientX, e.clientY]);
+  r.domElement.addEventListener("pointerup", e => { if (!down || Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 4 || !v.group) return;
+    const b = r.domElement.getBoundingClientRect(), rc = new THREE.Raycaster();
+    rc.setFromCamera(new THREE.Vector2((e.clientX - b.left) / b.width * 2 - 1, 1 - (e.clientY - b.top) / b.height * 2), cam);
+    const hit = rc.intersectObjects(v.group.children.filter(m => m.isMesh && m.visible && m.userData.role), false)[0]; select(hit ? hit.object.userData.i : null, true); });
+  (function loop(){ requestAnimationFrame(loop); const moved = c.update(); if (!moved && !v.dirty) return;
+    const d = cam.position.distanceTo(c.target); cam.near = Math.max(d / 200, 0.004); cam.far = d * 40 + 100; cam.updateProjectionMatrix();
+    key.position.copy(cam.position); key.target.position.copy(c.target); r.render(scene, cam); v.dirty = false; })();
+  return v;
+}
+const metalMat = new THREE.MeshStandardMaterial({color:0xf2d08f, metalness:1, roughness:0.24, envMapIntensity:2.1, side:THREE.DoubleSide, polygonOffset:true, polygonOffsetFactor:1, polygonOffsetUnits:1});
+const gemMat = new THREE.MeshPhysicalMaterial({color:0xdfe9ff, metalness:0.05, roughness:0, flatShading:true, transparent:true, opacity:0.6, envMapIntensity:2, side:THREE.DoubleSide});
+const roleMat = {}, selMat = new THREE.MeshStandardMaterial({color:0xff2d95, emissive:0xff2d95, emissiveIntensity:0.45, roughness:0.4, side:THREE.DoubleSide});
+for (const k in ROLES) roleMat[k] = new THREE.MeshStandardMaterial({color:ROLES[k][1], metalness:0.25, roughness:0.42, side:THREE.DoubleSide, polygonOffset:true, polygonOffsetFactor:1, polygonOffsetUnits:1});
+const lineMat = new THREE.LineBasicMaterial({color:0x1b2a3d});
+const roleOf = i => PLAN?.parts.find(p => p.i === i)?.role;
+const showColours = id => COLOR && !(id === "v2");
+function paint(){
+  for (const [id, v] of Object.entries(views)) { if (!v.group) continue;
+    for (const m of v.group.children) { const u = m.userData;
+      if (u.gem) { m.visible = GEMS; continue; }
+      if (m.isLineSegments) { m.visible = EDGE; continue; }
+      u.role = roleOf(u.i); m.material = u.i === SEL ? selMat : showColours(id) && u.role ? roleMat[u.role] : metalMat; }
+    v.dirty = true; }
+}
+function spread(){
+  for (const v of Object.values(views)) { if (!v.group) continue;
+    for (const m of v.group.children) m.position.copy(m.userData.c || new THREE.Vector3()).sub(v.mid).multiplyScalar(APART * 0.55);
+    v.dirty = true; }
+}
+function show(id, items, frame){
+  const v = views[id] || (views[id] = makeView($(id)));
+  if (v.group) { v.scene.remove(v.group); v.group.traverse(o => { if (o.isLineSegments) o.geometry.dispose(); }); }
+  v.group = new THREE.Group();
+  for (const it of items) { const m = new THREE.Mesh(it.geo, it.gem ? gemMat : metalMat); it.geo.computeBoundingBox();
+    m.userData = {i:it.i, gem:it.gem, c:it.geo.boundingBox.getCenter(new THREE.Vector3())}; v.group.add(m);
+    if (!it.gem) { const l = new THREE.LineSegments(edgesOf(it.geo), lineMat); l.userData = {i:it.i, c:m.userData.c}; l.visible = false; v.group.add(l); } }
+  v.scene.add(v.group);
+  const box = new THREE.Box3(); for (const it of items) box.union(it.geo.boundingBox);
+  v.mid = box.getCenter(new THREE.Vector3()); v.rad = box.getSize(new THREE.Vector3()).length() / 2 || 1;
+  if (frame) fit(v);
+  spread(); paint(); return v;
+}
+// border lines of the CAD faces: triangle sides used only once, because faces do not share points
+function edgesOf(geo){
+  if (geo.userData.edges) return geo.userData.edges.clone();
+  let out;
+  if (geo.index) { const f = geo.index.array, n = new Map(), p = geo.attributes.position.array, N = geo.attributes.position.count;
+    for (let i = 0; i < f.length; i += 3) for (const [a, b] of [[f[i], f[i+1]], [f[i+1], f[i+2]], [f[i+2], f[i]]]) { const k = a < b ? a * N + b : b * N + a; n.set(k, (n.get(k) || 0) + 1); }
+    const q = []; for (const [k, c] of n) if (c === 1) { const a = Math.floor(k / N) * 3, b = (k % N) * 3; q.push(p[a], p[a+1], p[a+2], p[b], p[b+1], p[b+2]); }
+    out = new THREE.BufferGeometry().setAttribute("position", new THREE.Float32BufferAttribute(q, 3)); }
+  else out = new THREE.EdgesGeometry(geo, 30);
+  geo.userData.edges = out; return out.clone();
+}
+function fit(v, dir){
+  const d = (dir || new THREE.Vector3(0.45, -0.75, 0.5)).clone().normalize(), f = v.cam.fov * Math.PI / 180, h = 2 * Math.atan(Math.tan(f / 2) * v.cam.aspect);
+  v.c.target.copy(v.mid); v.cam.position.copy(v.mid).addScaledVector(d, v.rad / Math.sin(Math.min(f, h) / 2) * (0.8 + APART * 0.55)); v.c.update(); v.dirty = true;
+}
+function link(a, b){
+  if (a.linked) return; a.linked = true; let busy = false;
+  const copy = (s, t) => s.c.addEventListener("change", () => { if (busy) return; busy = true; t.cam.position.copy(s.cam.position); t.cam.quaternion.copy(s.cam.quaternion); t.c.target.copy(s.c.target); t.c.update(); t.dirty = true; busy = false; });
+  copy(a, b); copy(b, a); b.cam.position.copy(a.cam.position); b.c.target.copy(a.c.target); b.c.update();
+}
+
+// ---- plan -------------------------------------------------------------------------------------------------------
+function select(i, scroll){
+  SEL = i; paint(); document.querySelectorAll(".pr").forEach(r => r.classList.toggle("sel", +r.dataset.i === i));
+  const p = PLAN?.parts.find(q => q.i === i);
+  $("tip").textContent = p ? `Part ${p.i}: ${ROLES[p.role][0].toLowerCase()}, ${p.why}` : "Turn: drag. Zoom: wheel. Click a part to select it.";
+  if (p && scroll) { const r = document.querySelector(`.pr[data-i="${i}"]`); r?.closest(".grp").classList.add("open"); r?.scrollIntoView({block:"nearest"}); }
+}
+function drawPlan(){
+  const open = new Set([...document.querySelectorAll(".grp.open")].map(g => g.dataset.r));
+  $("stones").innerHTML = Object.entries(PLAN.stones).map(([k, s], n) => `<div class="row"><label for="h${n}" style="flex:1">${esc(k || "Stones")} (${s.count} of ${s.diameter} mm): prong height</label>
+    <input type="number" id="h${n}" data-g="${esc(k)}" step="0.01" min="-0.5" max="3" value="${s.height}" style="width:72px"> <span>mm</span></div>`).join("") + "<p>Prong height is measured from the widest line of the stone (girdle).</p>";
+  $("stones").querySelectorAll("input").forEach(e => e.onchange = () => { const v = parseFloat(e.value); if (isFinite(v)) PLAN.stones[e.dataset.g].height = v; });
+  $("parts").innerHTML = Object.keys(ROLES).map(r => { const ps = PLAN.parts.filter(p => p.role === r); if (!ps.length) return "";
+    return `<div class="grp ${open.has(r) || ps.some(p => CHANGED.has(p.i)) ? "open" : ""}" data-r="${r}"><button class="gh"><span class="dot" style="background:${ROLES[r][1]}"></span><span>${ROLES[r][0]} (${ps.length})</span><span aria-hidden="true">▾</span></button>
+      <div class="pl">${ps.map(p => `<div class="pr ${CHANGED.has(p.i) ? "chg" : ""} ${SEL === p.i ? "sel" : ""}" data-i="${p.i}"><b title="Show this part">#${p.i}</b>
+        <select aria-label="What part ${p.i} is">${Object.keys(ROLES).map(q => `<option value="${q}" ${q === p.role ? "selected" : ""}>${ROLES[q][0]}</option>`).join("")}</select>
+        <input type="number" min="0" max="0.4" step="0.01" value="${p.edge_mm}" aria-label="Edge softness of part ${p.i} in mm" title="Edge softness in mm (0 = keep sharp)" ${p.role === "keep" ? "disabled" : ""}>
+        <small>${esc(p.why)}</small></div>`).join("")}</div></div>`; }).join("");
+  $("parts").querySelectorAll(".gh").forEach(b => { b.setAttribute("aria-expanded", b.parentNode.classList.contains("open")); b.onclick = () => b.setAttribute("aria-expanded", b.parentNode.classList.toggle("open")); });
+  $("parts").querySelectorAll(".pr").forEach(row => { const i = +row.dataset.i, p = PLAN.parts.find(q => q.i === i);
+    row.querySelector("b").onclick = () => select(SEL === i ? null : i);
+    row.querySelector("select").onchange = e => { p.role = e.target.value; p.why = "changed by hand"; CHANGED.add(i); drawPlan(); paint(); };
+    row.querySelector("input").onchange = e => { const v = parseFloat(e.target.value); if (isFinite(v)) { p.edge_mm = Math.min(0.4, Math.max(0, v)); CHANGED.add(i); } }; });
+}
+const say = (t, err) => { $("msg").textContent = t; $("msg").classList.toggle("err", !!err); };
+async function api(url, opt){ const r = await fetch(url, opt); let j; try { j = await r.json(); } catch { throw new Error("The server did not answer properly."); }
+  if (!r.ok) throw new Error(typeof j.detail === "string" ? j.detail : "Something was not accepted."); return j; }
+const send = (url, data) => api(url, {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(data)});
+$("file").onchange = async () => {
+  const f = $("file").files[0]; if (!f) return; const gen = ++GEN; JOB = null; PLAN = null; SEL = null; CHANGED.clear(); $("step2").hidden = true; $("go").disabled = false; $("bar").style.display = "none"; $("aimsg").textContent = ""; $("dl").style.display = $("sum").style.display = "none"; $("views").classList.add("one");
+  say("Reading the ring and working out what each part is…");
+  try {
+    const fd = new FormData(); fd.append("file", f); const j = await api("/api/multi/plan", {method:"POST", body:fd}); if (gen !== GEN) return;
+    JOB = j.job; PLAN = j.plan; OBJ = new Map(j.preview.objects.map(o => [o.i, {i:o.i, gem:o.kind === "GEM", geo:geometry(o, o.kind === "GEM")}]));
+    $("keyRow").hidden = j.ai; $("edge").value = PLAN.edge_mm; $("edgeV").textContent = PLAN.edge_mm.toFixed(2) + " mm"; COLOR = true; $("col").classList.add("on");
+    show("v1", [...OBJ.values()], true); $("step2").hidden = false; drawPlan(); say(`${PLAN.parts.length} metal parts found.`);
+  } catch (e) { if (gen === GEN) say(e.message, true); }
+};
+$("edge").oninput = () => { const v = +$("edge").value; $("edgeV").textContent = v.toFixed(2) + " mm"; PLAN.edge_mm = v; for (const p of PLAN.parts) if (!CHANGED.has(p.i)) p.edge_mm = v; };
+$("edge").onchange = drawPlan;
+
+// ---- AI helper: four pictures with part numbers -------------------------------------------------------------------
+function pictures(){
+  const v = views.v1, keep = [v.cam.position.clone(), v.c.target.clone(), APART, COLOR, SEL, EDGE], out = [];
+  APART = 0; COLOR = true; SEL = null; EDGE = false; spread(); paint(); const damp = v.c.enableDamping; v.c.enableDamping = false;
+  for (const d of [[0.45,-0.75,0.5],[0,-0.02,1],[0,-1,0.05],[-0.6,0.6,-0.5]]) {
+    fit(v, new THREE.Vector3(...d)); v.key.position.copy(v.cam.position); v.key.target.position.copy(v.c.target); v.r.render(v.scene, v.cam);
+    const src = v.r.domElement, k = Math.min(1, 1400 / Math.max(src.width, src.height)), cv = document.createElement("canvas"); cv.width = Math.round(src.width * k); cv.height = Math.round(src.height * k);
+    const g = cv.getContext("2d"); g.fillStyle = "#fff"; g.fillRect(0, 0, cv.width, cv.height); g.drawImage(src, 0, 0, cv.width, cv.height); g.font = "bold 13px sans-serif"; g.textAlign = "center"; g.textBaseline = "middle";
+    const ms = v.group.children.filter(m => m.isMesh && !m.userData.gem), rc = new THREE.Raycaster(), eye = v.cam.position;
+    for (const m of ms) { const pos = m.geometry.attributes.position, n = pos.count; let best = null;     // a point of this part that is really visible
+      for (let t = 0; t < 14 && !best; t++) { const p = new THREE.Vector3().fromBufferAttribute(pos, Math.floor((t + 0.5) / 14 * n)); rc.set(eye, p.clone().sub(eye).normalize());
+        const hit = rc.intersectObjects(ms, false)[0]; if (hit && hit.object === m) best = p; }
+      if (!best) continue; best.project(v.cam); const x = (best.x + 1) / 2 * cv.width, y = (1 - best.y) / 2 * cv.height, s = String(m.userData.i), w = g.measureText(s).width / 2 + 3;
+      g.fillStyle = "rgba(255,255,255,.9)"; g.fillRect(x - w, y - 8, 2 * w, 16); g.fillStyle = "#000"; g.fillText(s, x, y); }
+    out.push(cv.toDataURL("image/jpeg", 0.86)); }
+  [APART, COLOR, SEL, EDGE] = [keep[2], keep[3], keep[4], keep[5]]; v.cam.position.copy(keep[0]); v.c.target.copy(keep[1]); v.c.update(); v.c.enableDamping = damp; spread(); paint(); return out;
+}
+$("ask").onclick = async () => {
+  const b = $("ask"); b.disabled = true; $("aimsg").textContent = "Taking pictures and asking…"; const gen = GEN;
+  try { await new Promise(r => setTimeout(r, 30));
+    const a = await send(`/api/multi/ai/${JOB}`, {plan:PLAN, wish:$("wish").value, pictures:pictures(), key:$("key").value}); if (gen !== GEN) return;
+    PLAN = a.plan; CHANGED = new Set(a.changed); $("aimsg").textContent = (a.summary || "Done.") + (a.changed.length ? ` Changed parts are marked blue: ${a.changed.map(i => "#" + i).join(", ")}.` : " No part was changed."); drawPlan(); paint();
+  } catch (e) { $("aimsg").textContent = e.message; } finally { b.disabled = false; }
+};
+
+// ---- make -------------------------------------------------------------------------------------------------------
+$("go").onclick = async () => {
+  const gen = GEN, job = JOB; $("go").disabled = true; $("dl").style.display = $("sum").style.display = "none"; $("bar").style.display = "block"; $("bar").firstChild.style.width = "2%"; say("Starting…");
+  try {
+    await send(`/api/multi/run/${job}`, {plan:PLAN, rhino_version:+$("ver").value, lay_flat:$("flat").checked, drop_curves:$("nocur").checked, cut_seats:$("seats").checked});
+    let s; do { await new Promise(r => setTimeout(r, 1000)); s = await api(`/api/multi/status/${job}`); if (gen !== GEN) return;
+      $("bar").firstChild.style.width = Math.max(2, s.progress * 100) + "%"; say(`${s.text} · ${s.seconds} s`); } while (s.state === "running" || s.state === "waiting");
+    if (s.state === "error") throw new Error(s.text);
+    say("Loading the result…"); const view = await api(`/api/multi/view/${job}`); if (gen !== GEN) return;
+    const before = [], after = [];
+    for (const it of OBJ.values()) { const w = view[it.i], b = w?.before ? {i:it.i, geo:geometry(w.before)} : it; before.push(b); after.push(w?.after ? {i:it.i, geo:geometry(w.after)} : b); }
+    $("views").classList.remove("one"); COLOR = false; $("col").classList.remove("on"); $("col").setAttribute("aria-pressed", "false"); show("v1", before, false); await new Promise(r => setTimeout(r, 60)); show("v2", after, true); link(views.v1, views.v2); fit(views.v1);
+    report(s.report); $("dl").href = `/api/multi/download/${job}`; $("dl").style.display = "block"; say("");
+  } catch (e) { if (gen === GEN) say(e.message, true); }
+  finally { if (gen === GEN) { $("go").disabled = false; $("bar").style.display = "none"; } }
+};
+function report(r){
+  const L = [`${r.solids} separate metal solids, ${r.finished} of ${r.parts.length} parts worked on.`, `${r.prongs_lowered} prongs lowered with a round tip.`, `${r.rounded_mm} mm of edge rounded.`];
+  if (r.seats) L.push(`Stone seats cut in ${r.parts.filter(p => p.seats).length} parts, so no stone sits inside metal there.`);
+  if (r.seats_left) L.push(`Seats that could not be cut: ${r.parts.filter(p => p.seats_left).map(p => "#" + p.i).join(", ")}.`);
+  if (r.kept.length) L.push(`Left as they were because the work did not succeed: ${r.kept.map(i => "#" + i).join(", ")}.`);
+  const part = r.parts.filter(p => p.sharp_mm > 2 && p.rounded_mm < 0.7 * p.sharp_mm && p.state !== "kept"); if (part.length) L.push(`Some sharp edge is left on: ${part.map(p => "#" + p.i).join(", ")}.`);
+  if (r.rhino.problems.length) L.push("Check after saving found: " + r.rhino.problems.join("; "));
+  $("sum").innerHTML = `<b>Finished in ${Math.round(r.seconds)} s</b><ul>${L.map(x => `<li>${esc(x)}</li>`).join("")}</ul>`; $("sum").style.display = "block"; $("sum").scrollIntoView({block:"end"});
+}
+const toggle = (id, f) => $(id).onclick = () => { const on = f(); $(id).classList.toggle("on", on); $(id).setAttribute("aria-pressed", on); paint(); };
+toggle("col", () => COLOR = !COLOR); toggle("lin", () => EDGE = !EDGE); toggle("gem", () => GEMS = !GEMS); toggle("apart", () => { APART = APART ? 0 : 1; spread(); return !!APART; });
+$("fit").onclick = () => Object.values(views).forEach(v => v.group && fit(v));
+</script></body></html>

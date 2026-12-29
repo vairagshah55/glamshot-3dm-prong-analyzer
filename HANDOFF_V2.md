@@ -1,7 +1,7 @@
 # `glamshot-3dm-prong-analyzer` — Complete Engineering Handoff (`HANDOFF_V2.md`)
 
-> **Updated:** 2026-12-29 (`IST`, `+05:30`)
-> **Branch:** `version1.0` (large-face NURBS: `fbdfd12`; small-prong domes and stone seats: the commit after it)
+> **Updated:** 2026-12-30 (`IST`, `+05:30`)
+> **Branch:** `version2.0-multisolid` (new multi-solid route, Section 00 below). `version1.0` holds the single-solid routes and is unchanged at `fc6dffd`.
 > **Python / Tests:** All 104 tests pass (run in groups; the async Mesh-to-NURBS API test needs about 2 min on its own). Earlier: Python `3.13.7` in `.venv/`, **`77 passed, 443 warnings` (`191.56s`)** at `3acc41f`; after the `Meshtonurb3` fixes (`3bdd03b`), `tests/test_audit_fixes.py` + `tests/test_mesh_to_nurbs.py` passed (**`16 passed, 221 warnings`, `137.94s`**) and `node --check` passed on the `app/static/index.html` module script (`exit=0`) *(note: `numpy 2.6.0rc1` causes VTK `result.shape = shape` deprecation warnings)*.
 > **Current User Priority (2026-12-28):** Visually the ring is acceptable overall (smaller items like prong rounding/heights can wait). **The #1 blocker is now real CAD-designer feedback from Rhino: far too many rectangular NURBS Brep face seam lines across the ring body** (see **Section 7** below for exact measured numbers, verification of an independent agent's brief, and **potential** — not yet finalized — fixes).
 > **Companion docs:**
@@ -11,7 +11,61 @@
 
 ---
 
-## 0. READ FIRST — Compared with `Ring V2`: small prongs and stone seats (2026-12-29)
+## 00. READ FIRST — Multi-solid route: every part its own solid, original surfaces kept (2026-12-30)
+
+**Why.** The user asked for a file like the designer's own: cup, prongs, rails and stones as separate solids, each finished by itself, most original surfaces untouched, only sharp edges softened and prongs trimmed, without the trip through a mesh. Page: `/multi` (linked at the top right of the old page). Everything old still works as before.
+
+**How.** Each Rhino solid is read exactly, finished with real CAD operations, and written back into the original file in place of the old one. Stones, layers, curves and parts with nothing to do stay the original objects. Output: Rhino 5 by default.
+
+| File | What it does |
+|---|---|
+| `app/brepread.py` | Rhino Brep -> OpenCascade solid, exact: same surfaces, same trims |
+| `app/solids.py` | the tools: which edges show (`around`), rounding (`soften`), small-prong domes (`pillow`), stone seats (`cut_seats`), prong shortening (`shorten`), `stitch` |
+| `app/multisolid.py` | the plan (role, radius, height for each part), one job per part, writing the file |
+| `app/jobs.py` | worker processes; a step that hangs or crashes is skipped and the part goes on without it |
+| `app/planner.py` | optional Gemini helper: corrects the plan, never supplies geometry |
+| `app/multisolid_api.py`, `app/static/multisolid.html` | web API and page |
+| `tests/test_multisolid.py` | 22 tests |
+
+**What each part gets**
+- **Prong:** cut to the wanted height with a ball tip; what pokes into the hole under the stone is removed.
+- **Holder (cup), band, connector:** visible sharp edges rounded (0.12 mm, smaller where 0.12 does not fit). Where a part runs on level with its neighbour, the edge is left sharp: rounding it would open a groove between the two.
+- **Stone row:** cut into slices between the stones, finished in parallel, joined again. Each small flat prong becomes one smooth dome at the wanted height.
+- **Every part that reaches into a round stone:** the stone's seat is cut out of it with 0.02 mm play. Stones that are not round get no seat; the page says so.
+- **Keep:** size tag and lettering are left exactly as they are.
+
+**Human and AI help at the start.** The page shows the plan in colours before anything is computed: click a part, change its role, softness, or the prong height per stone group. The Gemini helper takes a wish in plain words and suggests changes to that plan (marked blue). It gets four pictures with part numbers and a table of sizes; no file, file name, layer or object name. Its answer is checked against known roles and safe limits. Needs `GEMINI_API_KEY` in the environment, or a key typed into the page.
+
+**Measured on the real ring** (`DR100180SB-DCRG0366-LJ-R01084.3dm`, about 5.5 min on 12 cores)
+
+| | |
+|---|---|
+| Metal solids | 63, all separate and closed; 56 finished, 7 left as the original object (4 size tag, 3 with nothing to do) |
+| Surface still on its original place (within 0.006 mm) | 91% |
+| Sharp edge that shows, rounded | 359 of 378 mm outside the stone row |
+| Ring V2's surface within 0.1 mm of ours | 99.4% (raw file: 94.9%) |
+| Largest distance for 99% of Ring V2's surface | 0.094 mm (single-solid route: 0.109, raw: 0.204) |
+| Metal inside the white stones | 0% (raw: 13 to 15%) |
+| Faces of the finished parts | 1,516 |
+| File read again: Rhino's check and a strict exact check | all solids valid and closed |
+
+**Not done yet, or not known**
+- **Nothing has been opened in real Rhino 5.** Checked with rhino3dm and OpenCascade only.
+- **The Gemini helper has not been tried with a real key.** Its code is tested with recorded answers.
+- Tested on one real ring. Stone rows with more than one line of stones, and stones that are not round, are untested: such a row is treated like a band.
+- The parts are not melted together: where a prong meets a cup there is a clean crease, not a smooth blend as in Ring V2. That is what "multi solid" means; use the single-solid route for a blended ring.
+- The slits between twin prongs and the grooves under the white stones keep their sharp sides. Connectors #53 and #54 are plates with a 0.1 mm wide side; most of their edge (5 mm) stays sharp.
+
+**Lessons, so nobody has to find them again**
+- OpenCascade changes the shapes it is given: a failed boolean widens corner tolerances in its input and every later try on that part fails. All booleans are now `SetNonDestructive(True)`, fillets work on copies.
+- "Valid" is not enough. OpenCascade accepts a corner where surfaces miss each other by 0.06 mm. `loosest()` measures it; more than 0.012 mm is refused.
+- To round only a stretch of an edge, round all of it and put the rest back (`_restore`): cut both shapes along the same tools and glue. Joining them directly takes ten times as long or never ends.
+- The seam line of a turned seat tool must lie outside the metal: 0.5 s against 10 to 29 s per cut.
+- **Tried and dropped:** melting prongs into the cups (a round prong meets the rounded rim nearly level; only about a quarter of the joins could be filleted, some crashed OpenCascade); ball caps on the small prongs followed by fillets (the corners rarely close); one fillet chain round each small prong top (same).
+
+---
+
+## 0. Compared with `Ring V2`: small prongs and stone seats, single-solid routes (2026-12-29)
 
 `Ring V2.3dm` (designer's hand-finished meshes) was aligned to the raw file by its 25 stones and compared with our output everywhere, not only by eye.
 
@@ -123,7 +177,7 @@ Section 7 below is the investigation that led here; where it disagrees with this
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 
-# Run full automated test suite (104 tests; several minutes, faster split over 3-4 terminals)
+# Run full automated test suite (104 tests; about 8 minutes split over 3 terminals; plus 22 in tests/test_multisolid.py, 1 minute)
 .\.venv\Scripts\python.exe -m pytest -v
 
 # Run targeted audit + Mesh-to-NURBS tests (~2m18s, 16 tests)

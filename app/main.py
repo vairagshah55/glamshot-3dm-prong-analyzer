@@ -12,7 +12,7 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from starlette.background import BackgroundTask
 
-from . import parser
+from . import multisolid_api, parser
 from .compare import compare
 from .logging_setup import configure_logging
 from .pipeline import process
@@ -21,6 +21,7 @@ from .rhino_version import SUPPORTED as RHINO_VERSIONS, resave
 
 log = configure_logging()
 app = FastAPI(title="GlamShot Prong Trimmer")
+app.include_router(multisolid_api.router)        # the multi-solid page at /multi
 _JOBS: "OrderedDict[str, str]" = OrderedDict()   # job id -> temp dir (kept for download, oldest evicted)
 _M2N_STATE: dict[str, dict] = {}
 _JOBS_LOCK = threading.Lock()

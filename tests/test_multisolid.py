@@ -1,0 +1,408 @@
+"""Multi-solid route: exact reading, edge softening, small prongs, job runner, the whole ring, the AI helper and the web API."""
+import base64
+import json
+import time
+
+import httpx
+import numpy as np
+import pytest
+import rhino3dm
+import trimesh
+from fastapi.testclient import TestClient
+from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut
+from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox, BRepPrimAPI_MakeCylinder
+from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt
+
+from app import brep3dm, brepread, jobs, multisolid, planner, solids
+from app.exporter import to_rhino_mesh
+from app.main import app
+from tests.test_pipeline import GIRDLE_R, make_gem
+
+HOLE_R = 1.5
+
+
+def box(a, b):
+    return BRepPrimAPI_MakeBox(gp_Pnt(*map(float, a)), gp_Pnt(*map(float, b))).Solid()
+
+
+def cylinder(at, r, h, axis=(0, 0, 1)):
+    return BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(*map(float, at)), gp_Dir(*map(float, axis))), float(r), float(h)).Solid()
+
+
+def field(shape):
+    return solids.Field(solids.closed_mesh(shape))
+
+
+# ------------------------------------------------------------------ a small ring with one stone, every part its own solid
+def ring_shapes():
+    outer = cylinder((0, 0, -2.2), 2.75, 2.1)
+    holder = solids.solids_of(BRepAlgoAPI_Cut(outer, cylinder((0, 0, -2.4), HOLE_R, 2.6)).Shape())[0]
+    s = {"holder": holder}
+    for k in range(4):
+        a = k * np.pi / 2 + np.pi / 4
+        s[f"prong{k}"] = cylinder((2.65 * np.cos(a), 2.65 * np.sin(a), -1.6), 0.35, 3.6)
+    s["band"] = box((-6, -1, -5), (6, 1, -2.1))
+    s["band2"] = box((6, -1, -5), (9, 1, -2.1))                 # continues the first one, level on all four sides
+    return s
+
+
+def ring_file(path, extra_curve=True):
+    f = rhino3dm.File3dm()
+    f.Settings.ModelUnitSystem = rhino3dm.UnitSystem.Millimeters
+    ids = {}
+    for n in ("Gems", "Prongs", "Metal"):
+        la = rhino3dm.Layer()
+        la.Name = n
+        ids[n] = f.Layers.Add(la)
+
+    def at(layer, name):
+        a = rhino3dm.ObjectAttributes()
+        a.LayerIndex, a.Name = ids[layer], name
+        return a
+    f.Objects.AddMesh(to_rhino_mesh(make_gem(), 1.0), at("Gems", "stone"))
+    for n, s in ring_shapes().items():
+        b, = brep3dm.shape_to_breps(s)
+        assert b.IsValid and b.IsSolid, n
+        f.Objects.AddBrep(b, at("Prongs" if n.startswith("prong") else "Metal", n))
+    if extra_curve:
+        f.Objects.AddCurve(rhino3dm.LineCurve(rhino3dm.Point3d(0, 0, 0), rhino3dm.Point3d(0, 0, 5)), at("Metal", "helper line"))
+    assert f.Write(str(path), 7)
+    return path
+
+
+def objects(path):
+    m = rhino3dm.File3dm.Read(str(path))
+    return {m.Objects[k].Attributes.Name: m.Objects[k].Geometry for k in range(len(m.Objects))}
+
+
+# ------------------------------------------------------------------ reading
+@pytest.mark.parametrize("make,volume", [
+    (lambda: rhino3dm.Brep.CreateFromBox(rhino3dm.Box(rhino3dm.BoundingBox(rhino3dm.Point3d(0, 0, 0), rhino3dm.Point3d(1, 2, 3)))), 6.0),
+    (lambda: rhino3dm.Brep.CreateFromSphere(rhino3dm.Sphere(rhino3dm.Point3d(1, 2, 3), 1.5)), 4 / 3 * np.pi * 1.5 ** 3),
+    (lambda: rhino3dm.Brep.CreateFromCylinder(rhino3dm.Cylinder(rhino3dm.Circle(rhino3dm.Point3d(0, 0, 0), 0.7), 2.0), True, True), np.pi * 0.49 * 2),
+])
+def test_brep_is_read_as_an_exact_closed_solid(make, volume):
+    s, ok = brepread.to_solid(make())
+    assert ok and solids.is_good(s)
+    assert solids.volume(s) == pytest.approx(volume, rel=0.01)
+
+
+def test_holder_survives_writing_and_reading_again():
+    s = ring_shapes()["holder"]
+    b, = brep3dm.shape_to_breps(s)
+    t, ok = brepread.to_solid(b)
+    assert ok and solids.is_good(t) and solids.writable(t)
+    v = solids.closed_mesh(t).vertices                            # mesh points lie on the surfaces: they must be exact
+    r, z = np.linalg.norm(v[:, :2], axis=1), v[:, 2]
+    off = np.min([np.abs(r - 2.75), np.abs(r - HOLE_R), np.abs(z + 2.2), np.abs(z + 0.1)], axis=0)
+    assert len(v) > 100 and off.max() < 1e-6
+
+
+# ------------------------------------------------------------------ edges
+def test_soften_rounds_every_edge_of_a_free_box():
+    b = box((0, 0, 0), (4, 3, 2))
+    s, rep = solids.soften(b, [], 0.12, budget_s=30)
+    assert solids.is_good(s) and solids.writable(s)
+    assert rep["sharp_mm"] == pytest.approx(36, rel=0.02) and rep["rounded_mm"] > 0.97 * rep["sharp_mm"]
+    assert not [e for e in solids.edges(s) if e.angle > 25]
+    assert abs(field(s)([[2, 1.5, 2.0]])[0]) < 0.003             # the faces themselves stay where they were
+    assert field(s)([[0.0, 0.0, 0.0]])[0] > 0.05                  # the corner is gone
+
+
+def test_edges_level_with_a_neighbour_stay_so_that_no_groove_appears():
+    a, b = box((0, 0, 0), (4, 2, 2)), box((4, 0, 0), (8, 2, 2))
+    s, rep = solids.soften(a, [field(b)], 0.12, budget_s=30)
+    assert solids.is_good(s)
+    assert rep["flush_mm"] == pytest.approx(8, rel=0.1)            # the four edges of the face where the two meet
+    f = field(s)
+    assert abs(f([[3.99, 1.0, 2.0]])[0]) < 0.004                  # level right up to the neighbour
+    assert f([[0.0, 1.0, 2.0]])[0] > 0.03                         # the far end is rounded
+
+
+def test_a_tiny_step_beside_a_neighbour_counts_as_level():
+    a, b = box((0, 0, 0), (4, 2, 2)), box((4, -1, -1), (8, 3, 1.95))
+    e = next(e for e in solids.edges(a) if np.allclose(e.pts[:, 0], 4) and np.allclose(e.pts[:, 2], 2))
+    assert (solids.around(e, [field(b)]) == solids.FREE).all()
+    assert (solids.around(e, [field(b)], reach=0.084) == solids.FLUSH).all()
+
+
+def test_shorten_gives_a_round_tip_at_the_wanted_height():
+    p = cylinder((0, 0, 0), 0.4, 4.0)
+    s, kind = solids.shorten(p, solids.closed_mesh(p, 0.01, 0.2), np.array([0, 0, 2.5]), np.array([0, 0, 1.0]))
+    v = solids.closed_mesh(s).vertices
+    assert kind == "ball" and solids.is_good(s)
+    assert v[:, 2].max() == pytest.approx(2.5, abs=0.01) and v[:, 2].min() == pytest.approx(0, abs=1e-6)
+    assert np.linalg.norm(v[v[:, 2] > 2.49][:, :2], axis=1).max() < 0.12
+
+
+# ------------------------------------------------------------------ small prongs cut from a bar
+@pytest.mark.parametrize("rise", [0.0, 0.07, -0.05])
+def test_flat_small_prongs_become_pillows_of_the_wanted_height(rise):
+    s = box((-2, -1, -1), (2, 1, 0))
+    from OCP.BRepOffsetAPI import BRepOffsetAPI_ThruSections
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakePolygon
+
+    def frustum(x):                                                # a small prong: flat top, walls that lean outwards
+        t = BRepOffsetAPI_ThruSections(True, True)
+        for h, w in ((-0.05, 0.42), (0.45, 0.30)):
+            p = BRepBuilderAPI_MakePolygon()
+            for a, b in ((-1, -1), (1, -1), (1, 1), (-1, 1)):
+                p.Add(gp_Pnt(x + a * w, b * w, h))
+            p.Close()
+            t.AddWire(p.Wire())
+        t.Build()
+        return solids.solids_of(t.Shape())[0]
+    s, _ = solids.fuse([s, frustum(-0.46), frustum(0.46)])
+    up = np.array([0, 0, 1.0])
+    tops = solids.flat_tops(s, up, lambda p: p[:, 2] - 0.2)
+    assert len(tops) == 2
+    t, done = solids.pillow(s, tops, np.array([1.0, 0, 0]), rise)
+    assert len(done) == 2 and solids.is_good(t) and solids.writable(t)
+    f = field(t)
+    assert np.abs(f([[-0.46, 0, 0.45 + rise], [0.46, 0, 0.45 + rise]])).max() < 0.01        # wanted height in the middle
+    assert (f([[-0.46 + 0.28, 0.28, 0.45], [0.46 - 0.28, -0.28, 0.45]]) > 0.08).all()    # the corners are gone
+    assert not [e for e in solids.edges(t) if e.angle > 60 and e.pts[:, 2].max() > 0.2 and np.ptp(e.pts[:, 2]) < 0.1]
+
+
+def test_a_cut_bar_can_be_stitched_together_again():
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Common
+    b = box((0, 0, 0), (6, 1, 1))
+    pieces = [solids.solids_of(BRepAlgoAPI_Common(b, box((x, -1, -1), (x + 2, 2, 2))).Shape())[0] for x in (0, 2, 4)]
+    planes = [((2, 0.5, 0.5), (1, 0, 0)), ((4, 0.5, 0.5), (1, 0, 0))]
+    s = solids.stitch(pieces, planes)
+    assert s is not None and solids.is_good(s) and solids.volume(s) == pytest.approx(6, rel=1e-3)
+    assert solids.stitch([pieces[0], pieces[2]], planes) is None      # a piece is missing: not one closed solid
+
+
+# ------------------------------------------------------------------ the job runner
+def _good_job(r, best):
+    best(box((0, 0, 0), (r, 1, 1)), {"r": r}, final=True)
+
+
+def _bad_job(best):
+    raise ValueError("no such luck")
+
+
+def _stuck_job(best):
+    b = box((0, 0, 0), (1, 1, 1))
+    best(b, {"step": 1})
+    slept = solids.steps(("sleep", 1), lambda: time.sleep(60) or "slept")
+    best(b, {"step": 2, "slept": slept}, final=True)
+
+
+def test_jobs_deliver_fail_and_get_past_a_hanging_step():
+    t0 = time.time()
+    r = jobs.run([("a", _good_job, (2.0,)), ("b", _bad_job, ()), ("c", _stuck_job, ()), ("d", _good_job, (3.0,), ("a",))], workers=3, step_s=3.0, total_s=40.0)
+    assert r["a"]["ok"] and r["a"]["finished"] and solids.volume(r["a"]["shape"]) == pytest.approx(2)
+    assert r["d"]["ok"] and r["d"]["notes"]["r"] == 3.0
+    assert not r["b"]["ok"] and "no such luck" in r["b"]["error"]
+    assert r["c"]["ok"] and r["c"]["finished"] and r["c"]["restarts"] == 1 and r["c"]["notes"]["slept"] is None
+    assert time.time() - t0 < 38
+
+
+# ------------------------------------------------------------------ stone seats
+UP = np.array([0, 0, 1.0])
+
+
+def test_a_seat_has_the_shape_of_its_stone_and_a_little_play():
+    gem = make_gem()
+    c = np.zeros(3)
+    prof = solids.stone_profile(gem, c, UP)
+    assert prof[:, 0].max() == pytest.approx(GIRDLE_R, abs=0.02) and prof[0][0] == pytest.approx(0, abs=0.02)
+    block = box((-4, -4, -0.6), (4, 4, 0.1))                      # metal all round the girdle
+    t, done, left = solids.cut_seats(block, [(gem, c, UP)], 0.02)
+    assert (done, left) == (1, 0) and solids.is_good(t) and solids.writable(t)
+    f = field(t)
+    k = prof[int(np.argmax(prof[:, 0]))]
+    w = np.linspace(0, 2 * np.pi, 40, endpoint=False)
+    at = lambda r, z: np.c_[r * np.cos(w), r * np.sin(w), np.full(40, z)]
+    assert (f(at(k[0] + 0.005, k[1])) > 0).all() and (f(at(k[0] + 0.05, k[1])) < 0).all()      # 0.02 mm of play, no more
+    assert f([[3.5, 3.5, 0.1]])[0] == pytest.approx(0, abs=1e-3)                            # the rest is as it was
+
+    # half a stone at the end of a slice: the other half of the block is cut by its neighbour with the very same outline
+    halves = [solids.cut_seats(b, [(gem, c, UP, d)], 0.02)[0] for b, d in ((box((-4, -4, -0.6), (0, 4, 0.1)), (-1, 0, 0)), (box((0, -4, -0.6), (4, 4, 0.1)), (1, 0, 0)))]
+    s = solids.stitch(halves, [((0, 0, 0), (1, 0, 0))])
+    assert s is not None and solids.volume(s) == pytest.approx(solids.volume(t), rel=2e-3)
+
+
+def test_a_shape_with_a_loose_corner_is_refused():
+    from OCP.BRep import BRep_Builder
+    from OCP.TopAbs import TopAbs_VERTEX
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+    s = box((0, 0, 0), (1, 1, 1))
+    assert solids.loosest(s) < 1e-3 and solids.writable(s)
+    BRep_Builder().UpdateVertex(TopoDS.Vertex(TopExp_Explorer(s, TopAbs_VERTEX).Current()), 0.06)
+    assert solids.is_good(s) and solids.loosest(s) == pytest.approx(0.06) and not solids.writable(s)
+
+
+def test_no_seat_where_none_is_needed_or_none_would_fit():
+    gem = make_gem()
+    away = box((GIRDLE_R + 0.1, -1, -1), (6, 1, 1))
+    t, done, left = solids.cut_seats(away, [(gem, np.zeros(3), UP)])
+    assert (done, left) == (0, 0) and t is away
+    grazing = box((GIRDLE_R - 0.02, -1, -1), (6, 1, 1))          # its seat is modelled already
+    assert solids.cut_seats(grazing, [(gem, np.zeros(3), UP)])[1:] == (0, 0)
+    square = trimesh.creation.box((3, 3, 1))
+    assert solids.stone_profile(square, np.zeros(3), UP) is None
+    b = box((-4, -4, -0.3), (4, 4, 0.3))
+    t, done, left = solids.cut_seats(b, [(square, np.zeros(3), UP)])
+    assert (done, left) == (0, 1) and t is b
+
+
+# ------------------------------------------------------------------ the plan
+def test_plan_names_every_part_and_takes_only_sensible_changes(tmp_path):
+    from app import parser
+    src = ring_file(tmp_path / "in.3dm")
+    model, parts, _ = parser.load(str(src))
+    plan = multisolid.suggest_plan(model, parts)
+    name = {p["name"]: p for p in plan["parts"]}
+    assert name["holder"]["role"] == "holder" and name["band"]["role"] == "band"
+    assert [name[f"prong{k}"]["role"] for k in range(4)] == ["prong"] * 4
+    i = name["band"]["i"]
+    new = multisolid.clean_plan({"edge_mm": 99, "stones": {"Gems": {"height": 0.5}, "nope": {"height": 1}},
+                                 "parts": [{"i": i, "role": "keep"}, {"i": name["holder"]["i"], "role": "castle", "edge_mm": -1}, {"i": 999, "role": "keep"},
+                                           {"i": name["band2"]["i"], "role": "row"}]}, plan)
+    got = {p["name"]: p for p in new["parts"]}
+    assert got["band"]["role"] == "keep" and got["holder"]["role"] == "holder" and got["holder"]["edge_mm"] == plan["edge_mm"]
+    assert got["band2"]["role"] == "band"                          # holds no stones, so it cannot be a stone row
+    assert new["edge_mm"] == plan["edge_mm"] and new["stones"]["Gems"]["height"] == 0.5 and "nope" not in new["stones"]
+    assert len(new["parts"]) == len(plan["parts"])
+
+
+# ------------------------------------------------------------------ the whole ring
+def _check_ring(src, dst, rep):
+    before, after = objects(src), objects(dst)
+    assert rep["rhino"] == {"version": 5, "problems": []} and rep["kept"] == []
+    m = rhino3dm.File3dm.Read(str(dst))
+    for k in range(len(m.Objects)):
+        g = m.Objects[k].Geometry
+        if isinstance(g, rhino3dm.Brep):
+            assert g.IsValid and g.IsSolid
+    assert "stone" in after and "helper line" in after
+    return before, after
+
+
+def test_whole_ring_stays_separate_solids(tmp_path):
+    src, dst = ring_file(tmp_path / "in.3dm"), tmp_path / "out.3dm"
+    seen = []
+    rep = multisolid.make(str(src), str(dst), {"stones": {"Gems": {"height": 0.4}}}, progress=lambda q, t: seen.append(q))
+    before, after = _check_ring(src, dst, rep)
+    assert set(before) == set(after)                              # nothing lost, nothing added, names kept
+    assert rep["solids"] == 7 and rep["finished"] == 7 and rep["prongs_lowered"] == 4
+    assert rep["rounded_mm"] > 0.85 * rep["sharp_mm"]
+    assert seen == sorted(seen) and seen[-1] <= 1
+    for k in range(4):
+        s, ok = brepread.to_solid(after[f"prong{k}"])
+        v = solids.closed_mesh(s).vertices
+        assert ok and v[:, 2].max() == pytest.approx(0.4, abs=0.01)       # girdle of the stone is at 0
+        r = np.linalg.norm(v[:, :2], axis=1)
+        assert not ((r < HOLE_R - 0.01) & (v[:, 2] < -0.1)).any()           # nothing of it in the hole under the stone
+    assert rep["seats"] >= 4 and rep["seats_left"] == 0           # the prongs reached into the stone
+    stone = np.asarray(make_gem().vertices)
+    for n in ("holder", "prong0", "prong3"):
+        assert field(brepread.to_solid(after[n])[0])(stone).min() > -0.03
+    # untouched faces are still the original surfaces: flat tops of the band stay exactly flat and in place
+    s, _ = brepread.to_solid(after["band"])
+    f = field(s)
+    assert np.abs(f([[0, 0, -5], [-3, 1, -3.5], [-6, 0, -3.5]])).max() < 0.003
+    assert abs(f([[5.99, 0, -5]])[0]) < 0.004                       # level with band2 right up to the join
+    v = rep["view"][next(p["i"] for p in rep["parts"] if p["role"] == "holder")]
+    n = v[1][2]
+    assert np.allclose(np.linalg.norm(n, axis=1), 1, atol=1e-3)     # real surface normals for the 3D view
+
+
+def test_parts_marked_keep_are_not_touched(tmp_path):
+    from app import parser
+    src, dst = ring_file(tmp_path / "in.3dm"), tmp_path / "out.3dm"
+    model, parts, _ = parser.load(str(src))
+    ids = [p.index for p in parts if p.kind != "GEM" and p.mesh is not None]
+    rep = multisolid.make(str(src), str(dst), {"parts": [{"i": i, "role": "keep"} for i in ids]}, drop_curves=True)
+    a, b = objects(src), objects(dst)
+    assert rep["finished"] == 0 and set(a) - set(b) == {"helper line"}
+    for n in b:
+        x, y = a[n].GetBoundingBox(), b[n].GetBoundingBox()
+        assert np.allclose([x.Min.X, x.Min.Z, x.Max.Y, x.Max.Z], [y.Min.X, y.Min.Z, y.Max.Y, y.Max.Z], atol=1e-5)
+
+
+# ------------------------------------------------------------------ the AI helper, without the network
+PLAN = {"parts": [{"i": 4, "name": "secret client ring", "layer": "Client X", "role": "band", "edge_mm": 0.12, "stones": [], "why": "body of the ring"},
+                  {"i": 7, "name": "", "layer": "", "role": "prong", "edge_mm": 0.12, "stones": [0], "why": "stands 1 mm too tall"}],
+        "stones": {"Gem 01": {"count": 3, "diameter": 2.5, "height": 0.45}}, "edge_mm": 0.12}
+PICTURE = "data:image/png;base64," + base64.b64encode(b"\x89PNG not a real picture").decode()
+
+
+def _client(answer, seen, status=200, missing=()):
+    def handle(req):
+        seen.append(req)
+        if req.method == "GET":
+            return httpx.Response(200, json={"models": [{"name": "models/gemini-9.1-flash", "supportedGenerationMethods": ["generateContent"]},
+                                                        {"name": "models/gemini-9.9-flash-image", "supportedGenerationMethods": ["generateContent"]}]})
+        if any(m in str(req.url) for m in missing):
+            return httpx.Response(404, json={})
+        return httpx.Response(status, json={"candidates": [{"content": {"parts": [{"text": answer if isinstance(answer, str) else json.dumps(answer)}]}}]})
+    return httpx.Client(transport=httpx.MockTransport(handle))
+
+
+def test_ai_helper_changes_the_plan_only_within_limits():
+    seen = []
+    ans = {"summary": "Part 4 is a size tag.", "edge_mm": None, "stones": [{"group": 0, "height_mm": 0.3}, {"group": 5, "height_mm": 1}],
+           "parts": [{"i": 4, "role": "keep", "why": "size tag"}, {"i": 7, "role": "prong", "edge_mm": 7, "height_mm": 0.2, "why": "lower"}, {"i": 99, "role": "keep", "why": ""}]}
+    a = planner.ask(PLAN, {4: {"size": "1 x 1 x 1", "volume": 1, "faces": 6}}, "keep the tag", [PICTURE], key="KEY123", client=_client(ans, seen))
+    new = multisolid.clean_plan(a["changes"], PLAN)
+    p = {q["i"]: q for q in new["parts"]}
+    assert p[4]["role"] == "keep" and "size tag" in p[4]["why"]
+    assert p[7]["edge_mm"] == 0.12 and p[7]["height_mm"] == 0.2 and len(new["parts"]) == 2
+    assert new["stones"]["Gem 01"]["height"] == 0.3
+    req = seen[0]
+    sent = req.content.decode()
+    assert "KEY123" not in str(req.url) and "KEY123" not in sent and req.headers["x-goog-api-key"] == "KEY123"
+    assert "secret client" not in sent and "Client X" not in sent and "Gem 01" not in sent and "keep the tag" in sent
+
+
+def test_ai_helper_finds_another_model_and_reports_plain_errors(monkeypatch):
+    seen = []
+    a = planner.ask(PLAN, {}, "", [], key="K", client=_client({"summary": "ok", "parts": []}, seen, missing=(planner.MODEL + ":",)))
+    assert a["model"] == "gemini-9.1-flash" and a["changes"]["parts"] == []
+    with pytest.raises(planner.PlannerError, match="could not be read"):
+        planner.ask(PLAN, {}, "", [], key="K", client=_client("not json", []))
+    with pytest.raises(planner.PlannerError, match="used up"):
+        planner.ask(PLAN, {}, "", [], key="K", client=_client({}, [], status=429))
+    with pytest.raises(planner.PlannerError, match="PNG or JPEG"):
+        planner.ask(PLAN, {}, "", ["data:text/html;base64,AAAA"], key="K", client=_client({}, []))
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    with pytest.raises(planner.PlannerError, match="No Gemini API key"):
+        planner.ask(PLAN, {}, "", [])
+
+
+# ------------------------------------------------------------------ the web API
+def test_web_api_from_upload_to_download(tmp_path, monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    src = ring_file(tmp_path / "in.3dm")
+    c = TestClient(app)
+    assert "Multi-solid" in c.get("/multi").text
+    with open(src, "rb") as f:
+        j = c.post("/api/multi/plan", files={"file": ("in.3dm", f)}).json()
+    job, plan = j["job"], j["plan"]
+    assert len(plan["parts"]) == 7 and j["ai"] is False and len(j["preview"]["objects"]) >= 8
+    assert c.post(f"/api/multi/ai/{job}", json={"plan": plan}).status_code == 400      # no key: a plain message, no crash
+    assert c.get(f"/api/multi/download/{job}").status_code == 404
+    for p in plan["parts"]:                                                      # quick: only one prong is worked on
+        if p["name"] != "prong0":
+            p["role"] = "keep"
+    assert c.post(f"/api/multi/run/{job}", json={"plan": plan, "rhino_version": 4}).status_code == 422
+    assert c.post(f"/api/multi/run/{job}", json={"plan": plan}).status_code == 200
+    for _ in range(600):
+        s = c.get(f"/api/multi/status/{job}").json()
+        if s["state"] in ("done", "error"):
+            break
+        time.sleep(0.2)
+    assert s["state"] == "done", s
+    assert s["report"]["finished"] == 1 and s["report"]["prongs_lowered"] == 1
+    v = c.get(f"/api/multi/view/{job}").json()
+    i = next(str(p["i"]) for p in plan["parts"] if p["name"] == "prong0")
+    assert v[i]["after"]["n"] and v[i]["before"]["v"] != v[i]["after"]["v"]
+    r = c.get(f"/api/multi/download/{job}")
+    assert r.status_code == 200 and rhino3dm.File3dm.FromByteArray(r.content).ArchiveVersion in (5, 50)
+    assert c.get("/api/multi/status/nope").status_code == 404
+    assert c.post("/api/multi/plan", files={"file": ("x.3dm", b"not a ring")}).status_code == 400
