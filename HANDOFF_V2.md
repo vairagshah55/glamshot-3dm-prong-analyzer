@@ -25,7 +25,7 @@
 | `app/jobs.py` | worker processes; a step that hangs or crashes is skipped and the part goes on without it |
 | `app/planner.py` | optional Gemini helper: corrects the plan, never supplies geometry |
 | `app/multisolid_api.py`, `app/static/multisolid.html` | web API and page |
-| `tests/test_multisolid.py` | 22 tests |
+| `tests/test_multisolid.py` | 23 tests |
 
 **What each part gets**
 - **Prong:** cut to the wanted height with a ball tip; what pokes into the hole under the stone is removed.
@@ -36,17 +36,17 @@
 
 **Human and AI help at the start.** The page shows the plan in colours before anything is computed: click a part, change its role, softness, or the prong height per stone group. The Gemini helper takes a wish in plain words and suggests changes to that plan (marked blue). It gets four pictures with part numbers and a table of sizes; no file, file name, layer or object name. Its answer is checked against known roles and safe limits. Needs `GEMINI_API_KEY` in the environment, or a key typed into the page.
 
-**Measured on the real ring** (`DR100180SB-DCRG0366-LJ-R01084.3dm`, about 5.5 min on 12 cores)
+**Measured on the real ring** (`DR100180SB-DCRG0366-LJ-R01084.3dm`, about 5.5 min on 12 cores with the charger in, 16 min on battery)
 
 | | |
 |---|---|
 | Metal solids | 63, all separate and closed; 56 finished, 7 left as the original object (4 size tag, 3 with nothing to do) |
 | Surface still on its original place (within 0.006 mm) | 91% |
-| Sharp edge that shows, rounded | 359 of 378 mm outside the stone row |
+| Sharp edge that shows, rounded | 360 of 378 mm outside the stone row; 84 of 256 mm in the row (the rest are slits and grooves) |
 | Ring V2's surface within 0.1 mm of ours | 99.4% (raw file: 94.9%) |
 | Largest distance for 99% of Ring V2's surface | 0.094 mm (single-solid route: 0.109, raw: 0.204) |
 | Metal inside the white stones | 0% (raw: 13 to 15%) |
-| Faces of the finished parts | 1,516 |
+| Faces of the finished parts | 1,451 |
 | File read again: Rhino's check and a strict exact check | all solids valid and closed |
 
 **Not done yet, or not known**
@@ -58,6 +58,7 @@
 
 **Lessons, so nobody has to find them again**
 - OpenCascade changes the shapes it is given: a failed boolean widens corner tolerances in its input and every later try on that part fails. All booleans are now `SetNonDestructive(True)`, fillets work on copies.
+- Time limits must count work, not seconds. On battery the laptop runs at half speed and the same ring lost 26 mm of rounding and two seats, because steps ran out of time. Limits now use processor time, corrected for the processor's present speed (`jobs._Clock`): a slow computer takes longer, the result should stay the same.
 - "Valid" is not enough. OpenCascade accepts a corner where surfaces miss each other by 0.06 mm. `loosest()` measures it; more than 0.012 mm is refused.
 - To round only a stretch of an edge, round all of it and put the rest back (`_restore`): cut both shapes along the same tools and glue. Joining them directly takes ten times as long or never ends.
 - The seam line of a turned seat tool must lie outside the metal: 0.5 s against 10 to 29 s per cut.
@@ -177,7 +178,7 @@ Section 7 below is the investigation that led here; where it disagrees with this
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 
-# Run full automated test suite (104 tests; about 8 minutes split over 3 terminals; plus 22 in tests/test_multisolid.py, 1 minute)
+# Run full automated test suite (104 tests; about 8 minutes split over 3 terminals; plus 23 in tests/test_multisolid.py, 1 minute)
 .\.venv\Scripts\python.exe -m pytest -v
 
 # Run targeted audit + Mesh-to-NURBS tests (~2m18s, 16 tests)

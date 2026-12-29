@@ -14,6 +14,37 @@ from .logging_setup import get_logger
 log = get_logger()
 
 
+class _Clock:
+    """Time limits count work, not seconds: processor time of this process, corrected for how fast the processor runs
+    just now. So a laptop on battery, a slow server or other busy programs make a ring take longer, but not worse."""
+    NORMAL = 0.0024                                           # seconds the small loop below takes on a normal computer
+
+    def __init__(self):
+        self.done, self.cpu, self.slow, self.t = 0.0, time.process_time(), 1.0, None
+
+    def slowness(self) -> float:
+        """How many times slower than normal the processor is (1 to 6), measured again every few seconds."""
+        if self.t is None or time.perf_counter() - self.t > 8.0:
+            best = 1e9
+            for _ in range(3):
+                t, x = time.perf_counter(), 0
+                for i in range(40000):
+                    x = (x * 31 + i) & 0xffff
+                best = min(best, time.perf_counter() - t)
+            self.slow, self.t = min(max(best / self.NORMAL, 1.0), 6.0), time.perf_counter()
+        return self.slow
+
+    def __call__(self) -> float:
+        """Seconds of work this process has done."""
+        cpu = time.process_time()
+        self.done += (cpu - self.cpu) / self.slowness()
+        self.cpu = cpu
+        return self.done
+
+
+work_time = _Clock()
+
+
 def write_shape(shape, path: str) -> None:
     from OCP.BRepTools import BRepTools
     BRepTools.Clean_s(shape)                                  # without its display mesh: smaller and quicker to read
@@ -49,6 +80,14 @@ class Best:
             np.save(os.path.join(self.folder, "best.npy"), points)
         if final:
             open(os.path.join(self.folder, "done"), "w").close()
+
+    def used(self) -> float:
+        """Seconds of work that went into this job before it was started again."""
+        p = os.path.join(self.folder, "used")
+        if not os.path.exists(p):
+            return 0.0
+        with open(p) as fh:
+            return float(fh.read())
 
     def last(self, points: bool = True):
         """(shape, notes, points) an earlier run of this job left, or None. points: only when it left points too."""
@@ -123,18 +162,40 @@ class _Job:
         self.key, self.fn, self.args, self.step_s, self.total_s = key, fn, args, step_s, total_s
         self.folder = tempfile.mkdtemp(prefix="exact_")
         self.t0, self.restarts = None, 0
+        self.used, self.step, self.mark, self.seen = 0.0, 0.0, None, None      # work so far, work in this step
 
     def file(self, n):
         return os.path.join(self.folder, n)
 
-    def stuck(self) -> bool:
+    def look(self, proc) -> None:
+        """Note how much work the worker has done since the last look. For one that does nothing at all, seconds count."""
+        import psutil
+        t = time.time()
+        if self.seen and self.seen[0] == proc.pid and t - self.seen[1] < 0.2:
+            return
         try:
-            return time.time() - os.path.getmtime(self.file("now")) > self.step_s
+            c = psutil.Process(proc.pid).cpu_times()
+        except psutil.Error:
+            return
+        cpu = c.user + c.system
+        try:
+            mark = os.path.getmtime(self.file("now"))
         except OSError:
-            return False
+            mark = None
+        if self.seen and self.seen[0] == proc.pid:
+            wall, busy = min(t - self.seen[1], 1.0), cpu - self.seen[2]            # at most 1: the computer may have been asleep
+            d = busy / work_time.slowness() if busy > 0.05 * wall else wall
+            self.used += d
+            self.step = self.step + d if mark is not None and mark == self.mark else 0.0
+        else:
+            self.step = 0.0
+        self.seen, self.mark = (proc.pid, t, cpu), mark
+
+    def stuck(self) -> bool:
+        return self.step > self.step_s
 
     def over(self) -> bool:
-        return time.time() - self.t0 > self.total_s
+        return self.used > self.total_s
 
     def again(self) -> bool:
         """After a hang or crash: put the step it was in on the list to skip. False when there is no such step."""
@@ -145,6 +206,8 @@ class _Job:
         with open(self.file("skip"), "a") as fh:
             fh.write(k + "\n")
         os.remove(self.file("now"))
+        with open(self.file("used"), "w") as fh:
+            fh.write(str(self.used))
         self.restarts += 1
         log.info("[exact] %s: one step hung or crashed, going on without it (%d)", self.key, self.restarts)
         return True
@@ -171,7 +234,8 @@ def default_workers() -> int:
 def run(tasks: list, workers: int | None = None, step_s=15.0, total_s: float = 150.0, progress=None,
         store: str | None = None, load: bool = True) -> dict:
     """tasks: [(key, function, args[, keys that must be finished first])]; the function gets `best=` and calls
-    best(shape, notes, final=True) when done. step_s: longest time for one step (a number, or function(key) -> number). store: folder that receives every result as <key>.brep, for later jobs.
+    best(shape, notes, final=True) when done. step_s: most work for one step in seconds (see _Clock; a number, or function(key) -> number).
+    total_s: the same for a whole job. store: folder that receives every result as <key>.brep, for later jobs.
     Returns {key: {"shape", "notes", "finished", "restarts", "seconds"[, "error"]}}."""
     workers = workers or default_workers()
     todo, pool, out = [(*t, ()) if len(t) == 3 else tuple(t) for t in tasks], [], {}
@@ -183,6 +247,7 @@ def run(tasks: list, workers: int | None = None, step_s=15.0, total_s: float = 1
                 if j is None:
                     continue
                 ended, alive = w.ended(), w.proc.is_alive()
+                j.look(w.proc)
                 if not ended and alive and not j.stuck() and not j.over():
                     continue
                 if not ended:                                  # hung, crashed or out of time

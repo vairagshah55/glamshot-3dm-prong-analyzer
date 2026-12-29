@@ -1,6 +1,8 @@
 """Multi-solid route: exact reading, edge softening, small prongs, job runner, the whole ring, the AI helper and the web API."""
 import base64
 import json
+import os
+import shutil
 import time
 
 import httpx
@@ -198,6 +200,36 @@ def test_jobs_deliver_fail_and_get_past_a_hanging_step():
     assert not r["b"]["ok"] and "no such luck" in r["b"]["error"]
     assert r["c"]["ok"] and r["c"]["finished"] and r["c"]["restarts"] == 1 and r["c"]["notes"]["slept"] is None
     assert time.time() - t0 < 38
+
+
+def test_time_limits_count_work_and_not_seconds(monkeypatch):
+    c = jobs._Clock()
+    t = c()
+    time.sleep(0.5)
+    assert c() - t < 0.2                                          # waiting is no work
+    j = jobs._Job("x", None, (), 5.0, 10.0)
+    try:
+        open(j.file("now"), "w").close()
+        me, cpu, now = type("P", (), {"pid": os.getpid()}), [0.0], [1000.0]
+        import psutil
+        monkeypatch.setattr(psutil, "Process", lambda pid: type("Q", (), {"cpu_times": lambda self: type("T", (), {"user": cpu[0], "system": 0.0})()})())
+        monkeypatch.setattr(jobs.time, "time", lambda: now[0])
+        monkeypatch.setattr(jobs.work_time, "slowness", lambda: 2.0)
+
+        def go(seconds, share):
+            for _ in range(int(seconds * 2)):
+                now[0] += 0.5
+                cpu[0] += 0.5 * share
+                j.look(me)
+        j.look(me)
+        go(9, 1.0)
+        assert not j.stuck()                                      # 9 seconds on a processor at half speed: 4.5 of work
+        go(2, 1.0)
+        assert j.stuck() and not j.over()
+        go(5, 0.0)
+        assert j.over()                                           # hanging without doing anything
+    finally:
+        shutil.rmtree(j.folder, ignore_errors=True)
 
 
 # ------------------------------------------------------------------ stone seats

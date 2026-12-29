@@ -36,6 +36,7 @@ RISE_MM = 0.12               # ... and how much metal may be put on top of them 
 SEAT_GAP_MM = 0.02           # play between a stone and the seat cut for it
 SEAT_DEEP_MM = 0.03          # metal that reaches less than this into a stone: the seat is modelled already
 PLUG_MM = 0.02               # a prong end is cut back this far behind the wall of the hole under the stone
+TOTAL_S = 300.0                 # most work for one part, in seconds of a normal computer (see jobs._Clock)
 
 
 # ------------------------------------------------------------------ what each part is
@@ -268,8 +269,9 @@ def _part_job(folder: str, d: dict, best):
         if last is None:
             jobs.write_shape(s, begin)
         start = s if last is None else jobs.read_shape(begin)
+        left = 0.8 * TOTAL_S - best.used()                     # the rest is for the seats
         s, rep = solids.soften(start, w.fields(mesh.bounds, but=(i,)), r, near_stone=w.near_stone(mesh.bounds), save=save,
-                               resume=last, budget_s=d.get("budget_s", 180.0), partly=d["role"] != "prong")
+                               resume=last, partly=d["role"] != "prong", budget_s=min(180.0, max(left, 10.0)))
         note.update(rep)
     note["same"] = s is raw                                    # nothing was done to it so far
     best(s, note)
@@ -690,7 +692,7 @@ def make(path: str, dst: str, plan: dict | None = None, lay_flat: bool = False, 
         if progress:
             progress(0.03, f"working on {len(tasks)} pieces, the big band parts take longest")
         slow = lambda key: 25.0 if role.get(int(key.split("_")[0])) in ("band", "row") else 14.0     # one step of a big part can take that long
-        res = jobs.run(tasks, workers=workers, step_s=slow, total_s=300.0, progress=tell, store=folder, load=False)
+        res = jobs.run(tasks, workers=workers, step_s=slow, total_s=TOTAL_S, progress=tell, store=folder, load=False)
         work = _Work(folder)
         shapes, lines = {}, []
         for p in plan["parts"]:
@@ -711,7 +713,7 @@ def make(path: str, dst: str, plan: dict | None = None, lay_flat: bool = False, 
                 sl = [x for k, x in res.items() if k.startswith(f"{p['i']}_")]
                 q["rounded_mm"] = round(sum(x["notes"].get("rounded_mm", 0) for x in sl), 1)
                 q["sharp_mm"] = round(sum(x["notes"].get("sharp_mm", 0) for x in sl), 1)
-            lines.append(q)
+            lines.append({k: round(v, 2) if isinstance(v, float) else v for k, v in q.items()})
         if progress:
             progress(0.94, "writing the file")
         count, names = {}, {}

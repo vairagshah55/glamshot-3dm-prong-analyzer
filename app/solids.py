@@ -23,6 +23,7 @@ from OCP.BRepTools import BRepTools
 from OCP.GCPnts import GCPnts_AbscissaPoint
 from OCP.collections import IndexedDataMap_TopoDS_Shape_List_TopoDS_Shape_TopTools_ShapeMapHasher as _EdgeFaces
 
+from .jobs import work_time
 from .logging_setup import get_logger
 
 log = get_logger()
@@ -516,8 +517,7 @@ def round_crown(shape, top: list, rest: list, r_top: float, r_side: float, budge
     """Small prongs cut from a bar: all edges around their tops together (as large as they take), then the upright
     corners and what else shows, one after the other, always in one common fillet so that corners close properly.
     Returns (shape, [(edge, radius or 0)])."""
-    import time
-    t0, sig = time.time(), _sig(shape)
+    t0, sig = work_time(), _sig(shape)
     old = closed_mesh(shape, 0.01, 0.3)
     line = {id(e): _dense(e) for e in top + rest}
     best, done = shape, []
@@ -533,7 +533,7 @@ def round_crown(shape, top: list, rest: list, r_top: float, r_side: float, budge
         done = [(e, r) for e, r in res if r > 0]
     if done and save:
         save(best, round(sum(e.length for e, _ in done), 2))
-    left = lambda: budget_s - (time.time() - t0)
+    left = lambda: budget_s - (work_time() - t0)
     sound = list(done)                                         # what `best` holds; `done` may run ahead of it
 
     def settle():
@@ -768,10 +768,9 @@ def round_edges(shape, picked: list, radius: float, budget_s: float = 40.0, ladd
     """Rolling-ball fillets on `picked` edges, as large as each one takes: all together first, then chain by chain so
     that one difficult corner does not cost the others. fade: {id(edge): (mm at its start, mm at its end)} over which
     the radius runs out to nothing. Returns (shape, [(edge, radius or 0)])."""
-    import time
     if not picked:
         return shape, []
-    t0, fade = time.time(), fade or {}
+    t0, fade = work_time(), fade or {}
     old = closed_mesh(shape, 0.01, 0.3) if check else None      # trials: a coarser mesh is enough to spot a wreck
     line = {id(e): _dense(e) for e in picked} if check else {}
     sig = _sig(shape)
@@ -801,7 +800,7 @@ def round_edges(shape, picked: list, radius: float, budget_s: float = 40.0, ladd
 
     def grow(group, r):                                       # as many chains of `group` as go together; halves on failure
         nonlocal best
-        if not group or time.time() - t0 > budget_s:
+        if not group or work_time() - t0 > budget_s:
             return
         s = attempt([(c[0], q) for c, q in done] + [(c[0], r) for c in group])
         if s is not None:
@@ -855,9 +854,8 @@ def soften(shape, others: list, radius: float, min_angle: float = 25.0, near_sto
     save: called with (shape, report, points) after every success, so that a job cut short still has its best result;
     resume: the last (shape, report, points) saved by an earlier run of the same job.
     Returns (shape, report)."""
-    import time
-    t0 = time.time()
-    left = lambda: budget_s - (time.time() - t0)
+    t0 = work_time()
+    left = lambda: budget_s - (work_time() - t0)
     rep = {"sharp_mm": 0.0, "rounded_mm": 0.0, "flush_mm": 0.0, "tiny_mm": 0.0, "edges": 0, "smallest": None}
     items, small, level, asked = [], [], [], []                # items: (edge, points, free stretches); level: flush stretches
     for e in edges(shape):
@@ -927,7 +925,7 @@ def soften(shape, others: list, radius: float, min_angle: float = 25.0, near_sto
         rep["rounded_mm"] = rounded(new)
         rep["smallest"] = round(min(radii), 3)
         if save:
-            save(out, {**rep, "seconds": round(time.time() - t0, 1)}, np.vstack(done))
+            save(out, {**rep, "seconds": round(work_time() - t0, 1)}, np.vstack(done))
         return True
 
     def same(group):                                           # the edges of `group` on the solid as it is by now
@@ -995,7 +993,7 @@ def soften(shape, others: list, radius: float, min_angle: float = 25.0, near_sto
         s, res = round_edges(out, ring, min(SEAT_MM, radius), budget_s=10.0)
         got = [(e, q) for e, q in res if q > 0]
         take(s, [_dense(e) for e, _ in got], min((q for _, q in got), default=0))
-    rep["seconds"] = round(time.time() - t0, 1)
+    rep["seconds"] = round(work_time() - t0, 1)
     return out, {k: (round(v, 2) if isinstance(v, float) else v) for k, v in rep.items()}
 
 
