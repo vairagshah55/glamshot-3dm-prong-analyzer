@@ -8,7 +8,7 @@ For the next Claude Code session. Read this file first. It covers both branches 
 | `AGENTS.md` (loaded automatically) | Basic description. Outdated in places: test counts, "open questions", and the Rhino.Compute recommendation. Where it disagrees with this file, this file is right. |
 | `CONVERSATION_HANDOFF.md` | History from the first laptop. Rarely needed. |
 
-**Contents:** 1 Goal and rules · 2 Open problems: two comments and one fault · 3 Git state · 4 Branch `version1.0` · 5 Branch `version2.0-multisolid` · 6 What worked and what failed · 7 Key facts · 8 Run, test, measure · 9 What to do next · 10 Open questions
+**Contents:** 1 Goal and rules · 2 The designer's comments, leaning prongs, roughness: fixed on `version1.0` · 3 Git state · 4 Branch `version1.0` · 5 Branch `version2.0-multisolid` · 6 What worked and what failed · 7 Key facts · 8 Run, test, measure · 9 What to do next · 10 Open questions
 
 ---
 
@@ -41,84 +41,74 @@ For the next Claude Code session. Read this file first. It covers both branches 
 
 ---
 
-## 2. Open problems (start here)
+## 2. The two comments and the leaning prongs (fixed on `version1.0`, 2026-12-30)
 
-The user looked at our file in Rhino on 2026-12-30 and sent two pictures. They will send them again (2.1 and 2.2). A third problem, 2.3, was found while writing this file. Copies of the pictures: `.cache/handoff/feedback_1_step_below_last_stone.png` and `feedback_2_small_prong_height.png`. **None of the three is fixed. No code has been changed for them.** The body in the pictures is one blended piece, so they come from the one-solid route (`version1.0`). Which exact file it was is not known; v2 and v3 both show the same two things.
+The user looked at our file in Rhino on 2026-12-30 and sent two pictures (`.cache/handoff/feedback_1_step_below_last_stone.png`, `feedback_2_small_prong_height.png`). A third fault was found while writing this file. All three are now fixed on `version1.0`; a fourth point (2.4) came later the same day and is fixed too. **`version2.0-multisolid` still has 2.1 and 2.2.** Committed and pushed together after the user agreed (2026-12-30).
 
-### 2.1 "It is not merging properly" (picture 1)
+### 2.1 "It is not merging properly" (picture 1): fixed
 
-**What it is.** Below the last white stone, the part that carries the white stones (object **#35**) ends on top of the band (object **#37** on the +x side). The end stands up to 0.09 mm proud of the band. In our result a bump with two dents is left there, instead of one part running smoothly into the other.
+**What it was.** The part that carries the white stones (object #35) ended up to 0.07 mm proud of the band (#37 on the +x side, #36 on the -x side). The smoothing only rounded that step into a short bump with two dents.
 
-**Where.** Circled spot: about x = 9.5, y = 0 to 2, z = 0.2 (stone #38 is just above it). The other end of the row has the same step at about x = -9.5, z = 0.05 (stone #52).
+**How it is solved** (new file `app/part_ends.py`, called from `unify_and_smooth` before the smoothing)
+1. `find` looks for places where one part ends as a small step on another. It measures the profile across every sharp edge with rays: both sides straight to 0.006 mm over 0.45 mm, level with each other to 6 degrees, step at most 0.15 mm and at its highest at least 0.03 mm, at least 0.4 mm long, two different parts. No object numbers are used.
+2. `blend` takes the step out: the upper part comes down and the lower one comes up, each by half the step at the end and by nothing 0.65 mm further on, along a curve without kinks.
+3. `originals.restore` puts the points there onto the *blended* original surface (`part_ends.on_surface`), so it neither undoes the blend nor leaves waves.
 
-**Measured** (outside radius of the band from the ring's axis, +x side; 1 degree is about 0.17 mm along the band):
+**Result** (outside radius of the band, +x side; 1 degree is about 0.17 mm)
 
-| Angle above horizontal | y = 0.35: raw / ours v3 / Ring V2 | y = 1.00 | y = 1.70 |
-|---|---|---|---|
-| 8 deg | 9.603 / 9.586 / 9.572 | (stone) | 9.580 / 9.574 / 9.559 |
-| 4 deg | 9.576 / 9.571 / 9.535 | 9.603 / 9.603 / 9.597 | 9.561 / 9.562 / 9.542 |
-| 2 deg | 9.555 / 9.548 / 9.498 | 9.601 / 9.602 / 9.597 | 9.553 / 9.547 / 9.520 |
-| 1.5 deg | 9.549 / 9.533 / 9.480 | 9.601 / 9.601 / 9.595 | 9.550 / 9.527 / 9.507 |
-| 1 deg | **9.468** / 9.503 / 9.460 | 9.599 / 9.600 / 9.593 | **9.476** / 9.497 / 9.492 |
-| 0 deg | 9.465 / 9.468 / 9.432 | 9.595 / 9.599 / 9.591 | 9.474 / 9.477 / 9.474 |
-| -2 deg | 9.461 / 9.462 / 9.417 | 9.595 / 9.597 / 9.587 | 9.473 / 9.476 / 9.471 |
-
-- The step is about **0.08 mm on both shoulders of the band and zero in the middle**, because the two parts have different cross-sections. That is why it looks like two dents.
-- **We spread the step over about 0.25 to 0.3 mm. The designer spread it over about 1.3 mm** and took a little metal off the row's end (up to 0.04 mm) to do it.
-
-**Why our software does this**
-- `version1.0`: the smoothing has one fixed strength (`sigma_mm = 0.078`), good for edges but far too short for a step between two nearly level parts. The newer step that puts untouched metal back on its original surface (`app/originals.py`) did not cause it (v2 has the same bump), **but it will undo a wider blend**: from 0.24 mm beside an edge it moves every point back onto the CAD surface. A blend zone must be excluded from it.
-- `version2.0-multisolid`: `solids.around()` recognises exactly this case ("the edge is only a small step") and leaves it sharp on purpose, because rounding it would dig a groove. Measured in the finished multi-solid file: the step is still completely sharp there, 0.08 mm at y = 0.35 and y = 1.70.
-
-**Ideas, not tried yet**
-1. *Find the places.* `solids.around()` (branch `version2.0-multisolid`) already labels such edges `FLUSH`. The same test can list all places where a part ends as a small step on a nearly level neighbour (step under about 0.15 mm, faces within about 20 degrees). Look for more of them than the two ends of the row. For example, picture 1 also shows the inside of the row ending in a hard step on the right-hand side of the ring.
-2. *`version1.0`:* after smoothing, take the mesh points within about 0.7 mm of such a step (not near stones, holes or prongs), hold the rim of that zone and let the inside relax into the smoothest surface (bi-Laplacian). `originals._spread` already solves this kind of system. Then mark the zone as a new shape so `originals.restore` leaves it alone.
-3. *`version2.0-multisolid`:* taper the last 0.8 mm or so of the row down to the band with an exact cut, or a very unequal chamfer (about 0.09 x 0.8 mm) on the end edge. The parts stay separate solids; only the step goes.
-4. Goal: no visible bump, transition 1 to 1.5 mm long, within about 0.02 mm of Ring V2 in the table above, stone seat and prongs of stones #38 and #52 unchanged.
-
-**Do not repeat:** "merge nearly equal overlapping surfaces everywhere" was built and removed on 2026-12-30. It worked on all nearly level surfaces of the ring, moved metal by about 0.02 mm, gave more faces (231 instead of 192) and no visible gain. This step is four times higher and needs a wide local blend, not a general merge.
-
-### 2.2 "Please increase the height of the prong" (picture 2)
-
-**Which prongs.** The small ones beside the white stones. They are not separate parts: they are cut out of object #35. The code calls them "castle prongs" or "retainers".
-
-**Measured** (top of the prong above the stone's girdle)
-
-| | Small prongs | Table of the white stone |
+| Angle | y = 0.35: raw / v3 / v4 / Ring V2 | y = 1.70: raw / v3 / v4 / Ring V2 |
 |---|---|---|
-| Raw file | 0.20 mm, flat | 0.29 to 0.33 mm |
-| Ours now | 0.25 mm (0.27 to 0.28 at the five larger stones in the middle) | 0.29 to 0.33 mm |
-| Ring V2 | 0.26 mm (0.24 to 0.27) | 0.26 to 0.31 mm |
+| 4 deg | 9.576 / 9.571 / 9.569 / 9.535 | 9.561 / 9.562 / 9.560 / 9.542 |
+| 2 deg | 9.555 / 9.548 / 9.531 / 9.498 | 9.553 / 9.547 / 9.529 / 9.520 |
+| 1 deg | 9.468 / 9.503 / 9.504 / 9.460 | 9.476 / 9.497 / 9.507 / 9.492 |
+| 0 deg | 9.465 / 9.468 / 9.485 / 9.432 | 9.474 / 9.477 / 9.493 / 9.474 |
+| -2 deg | 9.461 / 9.462 / 9.463 / 9.417 | 9.473 / 9.476 / 9.476 / 9.471 |
 
-**So we already match Ring V2, and the user wants them higher than that.** The user has not said how high. A sensible first try is level with the table or slightly above it: 0.30 to 0.35 mm, better written as a share of the crown height (1.0 to 1.15 instead of 0.85) so it fits every stone size.
+At y = 1.70 v4 is within 0.02 mm of Ring V2. At y = 0.35 Ring V2 lies about 0.04 mm lower everywhere, also far from the step, where nothing had to change; we stay on the CAD surface there.
 
-**The blue stones' prongs, in case the user means those too:** ours end about 0.44 mm above the girdle, Ring V2's about 0.50 mm (0.47 to 0.58). They are set by the main height on the page (0.45). Picture 2 shows the small prongs in front, so start there and ask about the blue ones.
+**Other places like this.** All small steps of the ring were listed and the whole surface was compared with Ring V2 (direction of the surface, 90,000 points). Only the two ends of the white row had a bump that Ring V2 does not have. The other steps (along the strands, under the collets, on the size tag) look the same in Ring V2: they are design. The one other visible difference is the beads between the blue holders (Section 4.4).
 
-**Where the height is set**
-- `app/castle.py`: `castle_height()` = `0.85 x crown height`; `MAX_RAISE_MM = 0.12`: a tip is never built more than 0.12 mm above the metal in the raw file. **That caps the height at about 0.31 mm whatever is typed.** The cap is applied in `app/nurbs_polish.py`, `_retainer_zones()`.
-- On the page: the height field of the stone group `Gem 03`. In code: `layer_heights={"Gem 03": 0.30}`.
-- `app/pipeline.py`, `static_hs`: a separate low cap for the earlier "extend" step. It does not limit the final height when the metal is smoothed.
-- `version2.0-multisolid`: `RISE_MM = 0.12` in `app/multisolid.py` is the same kind of cap; the height comes from the plan (field per stone group on the page `/multi`).
+### 2.2 "Please increase the height of the prong" (picture 2): done, new default
 
-**Tested on 2026-12-30, no code change:** with 0.30 typed for `Gem 03`, the small prongs come out at 0.30 mm everywhere (the two end walls stay at 0.17), still nicely rounded, mesh closed. The result is saved as `white030` in the measuring kit; picture `.cache/handoff/prongs_white030.png`. So up to about 0.31 mm only the default has to change. Higher than that needs `MAX_RAISE_MM` raised too, and a look at the shape.
+Top of the small prongs above the girdle: raw 0.20, v3 0.25, **v4 0.32 to 0.36 mm**, Ring V2 0.26. That is a little above the stone's table (0.29 to 0.33). The two end walls behind the last stones stay at 0.17.
 
-**Watch out for**
-- The prong also has to stay wide enough and lean over the stone. A thin, tall prong looks like a spike. Above about 0.33 mm the dome may need a taller straight part under it (`rise`, `h0` in `castle.dome_tools`).
-- The walls behind the last stones (#38 and #52) are deliberately not domed or raised (0.17 mm; Ring V2 has 0.16 to 0.18).
-- Change the default as well, because the user never changes settings. The suggested value on the page comes from `app/analysis.py`.
-- Look at picture 2 again when done: under the prongs there is also a soft, slightly wavy line along the band. It has not been measured.
+- `castle.CROWN_SHARE = 1.10` (was 0.85), `MAX_RAISE_MM = 0.18` (was 0.12). The page suggests the same height (0.34 for `Gem 03`).
+- **Raising the height alone gave slanted tips like a shark fin.** The flat tops in the CAD file fall away from the stone by about 0.06 mm, so an outline taken near the top misses the low side. Now the outline is taken where the prong is still whole, a short straight piece stands on it, and the dome (nearly a quarter circle) sits on top.
+- **The button "Fill hand-finished preset" gave thin, uneven small prongs** (also in v3's designer file, 0.21 to 0.24 mm). It ticks "Dome the beads of micro settings" (`extend.round_beads`), which melted these prongs before the dome step reached them. `pipeline._domed_later` now makes that older tool skip every stone whose small prongs `castle.py` shapes. With and without the button the shape is now the same; with it each stone gets its own height (0.32 or 0.36), without it 0.34 for all.
+- The user did not say how high. If they want another height, change `CROWN_SHARE`, or type a height for `Gem 03`. The cap is the raw file's metal + 0.18 mm.
+- The blue stones' prongs were not changed (0.44 mm; Ring V2 about 0.50).
 
-### 2.3 A fault in our newest work: leaning prongs (found while writing this)
+### 2.3 Leaning prongs: fixed
 
-**The nine prongs shared by two blue stones (#55 to #63) lean to one side in v3.** Their tips sit 0.11 to 0.16 mm off the prong's axis. In v2 it was 0.03 to 0.06 mm, in Ring V2 0.01 to 0.04 mm. Picture: `.cache/handoff/leaning_prong_v3.png` (top row). The user has not mentioned it. **Fix it first, and do not send v3 to the designer.** The work was committed with this fault so that nothing could get lost. The tests did not catch it, so add one.
+The nine prongs shared by two blue stones (#55 to #63) leaned by 0.11 to 0.16 mm in v3. Now 0.002 to 0.013 mm (v2 0.03 to 0.06, Ring V2 0.01 to 0.04). They still stand 0.45 mm above both stones.
+1. `trimmer.trim_and_polish` takes the centre and directions of the round tip from the area of the cut, not from its corner points.
+2. `geometry_engine.choose_plane(..., prong=mesh)` cuts a prong shared by equal stones square to the middle of their directions. It used one stone's plane, tilted by 9 degrees. A clearly lower stone nearby (more than 0.10 mm) has no say. The "flush" finish still uses one stone's plane.
 
-**Cause, confirmed.** `trimmer.trim_and_polish` places the round tip at the plain average of the corner points of the cut (`ctr = cap.mean(0)`) and takes its direction from the same points. Both depend on how the mesh is divided, not on the shape. Since the fine meshes are used (`parser.fine_meshes`), the points are spread differently and the tip moved sideways.
+`tests/test_prong_tips.py` fails with either of the two old versions.
 
-**Fix, half tested** (`.cache/handoff/tip_centre_test.py` runs it on a copy, project code untouched):
-1. Take the centre and the two axes from the **area** of the cut instead of its corner points. Tip offset on the fine mesh: 0.14 to 0.07 mm for shared prongs, 0.02 to 0.006 mm for the others.
-2. The remaining 0.07 mm most likely comes from `geometry_engine.choose_plane` (reasoned, not tested): for a shared prong it uses the direction of only one of the two stones, so the cut is tilted by about 9 degrees. Use the mean direction, or centre the dome on the prong's own axis. Take care that the prong never ends below the wanted height on either stone.
+### 2.4 "Can you see the roughness in our rendering?" (picture 3, 2026-12-30 evening): fixed
 
-A quick way back to the v2 behaviour is to cut prongs on the ordinary meshes and use the fine ones only for the other metal.
+The user opened our finished NURBS file in the page (panel "Original") and saw dark patches and streaks on the inside of the white stone row. **It was both the drawing and the surfaces.**
+
+1. **Drawing (the big patches).** Large faces hold rounded edges and plain areas at once. The page made triangles reaching from a rounded rim far into the plain area, so the rim's shine was drawn across it. `tessellate._finer` now cuts triangles where the surface between two points faces another way than the points suggest. Only for metal finished here (`parser._fitted`); CAD parts are meshed exactly as before, because those meshes also feed the calculation. **Trap:** a surface read from a file has the type `Surface`, never `NurbsSurface`. The first version of `_fitted` asked for the type, so it never recognised a file, while tests with shapes made in memory passed. Always test with a saved file. The smooth-mesh and NURBS panels never showed the fault: they draw directions only at the mesh points, where the surface was right. **So check a finished file by opening it in the real page**, not only in the result panel, and not only in own pictures: soft light hid ragged rims that the page's hard light shows (`compare_v5_roughness.png`, made with `open_page.mjs`).
+2. **Surfaces (the fine streaks), real and also in v2 to v4.** Control points lie 0.03 to 0.05 mm apart wherever a small feature needs it, and because the grid is rectangular they run on through plain areas. There the mesh has a point only every 0.14 mm. In between nothing held the surface, and it wobbled by less than 0.001 mm. That is up to 5 degrees of direction at the worst places. The fix is in `surface_fit.py`:
+   - `Chart._samples` gives the fit points of the true curved shape every 0.04 mm (`_curved`, PN triangles), not only mesh points and edge middles.
+   - `Chart._align` also fits the surface to the known directions there.
+   - The true directions now travel from the smoothing step through the mesh file into the fit (`mesh_to_nurbs._known_directions`). Before, they were guessed again from triangles.
+
+This is also the "wavy line under the small prongs" of picture 2. An earlier version of this file said it is not in our surfaces. **That was wrong**: it was measured only at the mesh points.
+
+| Direction error on plain, untouched metal, exact surfaces sampled every 0.05 mm (`ripple.py`) | 50% | 90% | 99% |
+|---|---|---|---|
+| v3 | 0.10 | 0.44 | 1.92 |
+| v4 | 0.10 | 0.44 | 2.02 |
+| v5 | 0.05 | 0.30 | 1.60 |
+
+Neighbouring faces also meet more smoothly: 90% of the seam points within 1.2 degrees (4.1 before), 99% within 3.4 (13.7 before), measured with one and the same division into 214 faces.
+
+**What is left:** very faint marks close to a few hole rims under the white stones, visible only zoomed in. Our smooth mesh shows some of them too.
+
+**Crossing edges.** The first full run reported "3 face edges cross each other". Cause: `_Seams.untangle` smoothed a whole seam even when only two of its points were too close, which straightened real bends. Now such points are only slid along the seam (`crowded`), and the best round is kept. Four divisions of the ring were checked: none crossing.
 
 ---
 
@@ -126,16 +116,22 @@ A quick way back to the v2 behaviour is to cut prongs on the ordinary meshes and
 
 | Branch | State | What it is |
 |---|---|---|
-| `version1.0` | committed and pushed on 2026-12-30, on top of `fc6dffd` | One blended solid. The main route. Checked out now. |
-| `version2.0-multisolid` | `358647b`, pushed, complete | Every part its own solid. Made from `fc6dffd`, so it does not have the newest work of `version1.0`, nor this file (`git show version1.0:HANDOFF_V3.md` shows it from there). |
+| `version1.0` | pushed on 2026-12-30: `50c4072`, then the fixes of Section 2 as one commit on top of it | One blended solid. The main route. Checked out now. |
+| `version2.0-multisolid` | `358647b`, pushed, complete | Every part its own solid. Made from `fc6dffd`, so it does not have the later work of `version1.0` (nor the fixes of Section 2), nor this file (`git show version1.0:HANDOFF_V3.md` shows it from there). |
 | `main` | `f5c9d18` on GitHub | Old. |
 | `handoff/context-and-images`, `test-improve` | old | Not needed. |
 
-**In the newest commit on `version1.0`** (exact original surfaces, true shading, this handoff):
+**In commit `50c4072`** (exact original surfaces, true shading, this handoff):
 changed: `HANDOFF_V2.md`, `app/exporter.py`, `app/main.py`, `app/mesh_to_nurbs.py`, `app/parser.py`, `app/pipeline.py`, `app/preview.py`, `app/static/index.html`, `app/surface_fit.py`, `app/surface_polish.py`, `app/tessellate.py`
 new: `app/originals.py`, `app/shading.py`, `tests/test_originals.py`, `HANDOFF_V3.md`
 
-All 114 tests passed on this code, but it contains the leaning-prong fault (2.3). To see the state before it, use `fc6dffd`.
+That commit contains the leaning-prong fault. To see the state before it, use `fc6dffd`.
+
+**In the commit after it** (the fixes of Section 2):
+changed: `app/analysis.py`, `app/castle.py`, `app/geometry_engine.py`, `app/mesh_to_nurbs.py`, `app/originals.py`, `app/parser.py`, `app/pipeline.py`, `app/surface_fit.py`, `app/surface_polish.py`, `app/tessellate.py`, `app/trimmer.py`, `app/static/index.html`, `tests/test_castle.py`, `tests/test_surface_fit.py`, `tests/test_surgical_nurbs.py`, `tests/test_tessellate.py`, `HANDOFF_V3.md`
+new: `app/part_ends.py`, `tests/test_part_ends.py`, `tests/test_prong_tips.py`
+
+All 137 tests passed (run in groups). One old test was changed on purpose: `test_mixed_stone_rec_layer_heights...` in `tests/test_surgical_nurbs.py` demanded that small prongs end *under* the table, which is what the user asked to change.
 
 **Combining the branches:** a trial merge (nothing was changed) gives conflicts in only two files, `HANDOFF_V2.md` and `app/main.py` (one import line and the lines beside it). `app/static/index.html` merges by itself. The new pieces are separate files and separate pages, so one branch with both routes is realistic.
 
@@ -146,9 +142,9 @@ All 114 tests passed on this code, but it contains the leaning-prong fault (2.3)
 | Result | one closed solid, all metal melted together | 63 separate closed solids |
 | Joins | smooth blends like Ring V2 | a clean crease where parts meet |
 | Surfaces | new NURBS faces laid exactly over the originals | the original Rhino faces themselves |
-| Faces | 182 | 1,451 over 56 finished parts |
+| Faces | 211 (v3 182) | 1,451 over 56 finished parts |
 | Match with Ring V2 within 0.1 mm | 98.0% (measured from our surface to Ring V2) | 99.4% (measured from Ring V2 to ours) |
-| Time | about 7 min | about 5.5 min plugged in, 16 on battery |
+| Time | about 9 to 14 min | about 5.5 min plugged in, 16 on battery |
 | Page | `/` | `/multi` |
 
 The two percentages were measured in opposite directions, so do not compare them directly.
@@ -162,9 +158,9 @@ The two percentages were measured in opposite directions, so do not compare them
 1. **Read** (`app/parser.py`): load the file, sort objects into stones, prongs, other metal and hidden. Mesh the metal. Cached in `.cache/*.npz` (only the 5 newest are kept).
 2. **Prongs and stones** (`app/pipeline.py`, `geometry_engine.py`, `trimmer.py`, `extend.py`): find every stone's centre, direction, girdle and table; cut prongs to height; extend short ones.
 3. **Fine meshes** (`parser.fine_meshes`, new): metal is meshed again from its exact surfaces at 0.002 mm.
-4. **Join and smooth** (`app/surface_polish.py`, `unify_and_smooth`): join all metal; clean the holes under stones; give the small prongs domes (`castle.py`); compute a distance field on a fine grid (0.036 mm asked; on this ring it becomes 0.040 mm because of a size limit in `_choose_voxel`); smooth it (`sigma 0.078 mm`, grooves protected); cut the stone seats (`seats.py`); turn the field into a mesh of 360,000 triangles.
+4. **Join and smooth** (`app/surface_polish.py`, `unify_and_smooth`): join all metal; clean the holes under stones; give the small prongs domes (`castle.py`); blend part ends into the band (`part_ends.py`); compute a distance field on a fine grid (0.036 mm asked; on this ring it becomes 0.040 mm because of a size limit in `_choose_voxel`); smooth it (`sigma 0.078 mm`, grooves protected); cut the stone seats (`seats.py`); turn the field into a mesh of 360,000 triangles.
 5. **Put points back** (new): `_settle` pulls the points onto the smoothed field; `originals.restore` puts every untouched point exactly back on its CAD surface. Within 0.10 mm of an edge the softened shape stays; from 0.24 mm on it is original; in between it fades. Near stones 0.02 to 0.12 mm.
-6. **NURBS** (`app/mesh_to_nurbs.py`, `app/surface_fit.py`): split the mesh into large regions, unroll each, fit one trimmed bicubic surface per region, join them along shared curves into one closed solid. If a body fails, it falls back to the older quad grid (`quad_layout.py`) and the page says so.
+6. **NURBS** (`app/mesh_to_nurbs.py`, `app/surface_fit.py`): split the mesh into large regions, unroll each, fit one trimmed bicubic surface per region through points *and* directions (Section 2.4), join them along shared curves into one closed solid. If a body fails, it falls back to the older quad grid (`quad_layout.py`) and the page says so.
 7. **Write and check** (`app/brep3dm.py`, `rhino_version.py`): write a real Rhino polysurface with our own encoder, read it back and check it.
 8. **Show** (`app/preview.py`, `app/shading.py`, `app/static/index.html`): three panes with true surface directions. `?guess` in the address shows the old guessed shading.
 
@@ -172,26 +168,28 @@ There is also an older, optional route `NURBS (OCCT)` (`app/nurbs.py`, `app/nurb
 
 ### 4.2 Settings the page uses
 
-Prong height 0.45 mm above the girdle for the blue stones, tip roundness 0.75, extend, join, smooth, cut seats, drop curves, Rhino 5, grid 0.036 mm. The small prongs follow `castle_height()` unless a height is typed for `Gem 03`.
+Prong height 0.45 mm above the girdle for the blue stones, tip roundness 0.75, extend, join, smooth, cut seats, drop curves, Rhino 5, grid 0.036 mm. The small prongs follow `castle_height()` (110% of the stone's crown height) unless a height is typed for `Gem 03`; the page fills in 0.34 by itself.
 
-### 4.3 Results on the real ring (full run through the page, 2026-12-30)
+### 4.3 Results on the real ring (file v5, full run through the page without the preset button, 2026-12-30)
 
-- One valid closed solid, 182 faces, 699 edges, 958 mm of edges, 20.7 MB, 25 stones, no quality notes.
-- Largest distance from the smooth mesh: 0.018 mm.
-- Untouched faces against the CAD surface: 0.0 um typical, 0.5 um for 90%. Before this work: 9.2 and 14.7 um.
-- Against Ring V2: 98.0% within 0.1 mm, 99.4% within 0.2 mm.
-- Editing test in OpenCascade: 2 cuts in half and 9 holes or ball cuts, all right.
-- Time when nothing else runs: about 3.5 min for the mesh, about 3.5 min for the NURBS.
+- One valid closed solid, Rhino 5, 211 faces, 793 edges, 1033 mm of edges, 24.9 MB, 25 stones, no quality notes. The division into faces is the same as before the change of Section 2.4. v3 had 182 faces, 699 edges, 958 mm. With the preset button v4 had 224 faces. See Section 9, item 3.
+- Largest distance from the smooth mesh 0.015 mm. Largest gap between edges 0.011 mm at a single edge (the old fit gives 0.008 on the same division; up to 0.018 on others).
+- 721,000 control points (about a third more than the old fit on the same division), therefore the larger file.
+- Untouched faces against the CAD surface: 0.0 um typical, 0.3 um for 90%, 3.8 um for 99% in the mesh (as v3).
+- Against Ring V2: 98.0% within 0.1 mm, 99.4% within 0.2 mm (v4's mesh; the mesh step did not change).
+- Editing test in OpenCascade (`edits.py`): 17 of 18 right. The added ball at (-9.46, 0.16, -1.52) fails, as in v3 and v4; with another division (214 faces) all 18 were right.
+- Time 9 to 14 min, depending on what else the computer does: about 5 min for the mesh, the rest for the NURBS. Opening the finished file in the page takes about 40 s (30 before).
 
 ### 4.4 Known limits
 
 - About two thirds of this delicate ring lies within 0.24 mm of an edge, so only about 31% of the surface is exactly original and about 59% at least partly. (The log's `original_share` says 0.25: it counts only triangles with all three corners back.)
-- The leaning shared prongs (2.3).
+- `part_ends` only treats steps up to 0.15 mm on straight, level neighbours. Higher steps, curved ends and steps inside one part are left alone.
+- Rhino draws the file with its own triangles. With the setting "Jagged & faster" it can show the same kind of patches as in 2.4 (1) although the surface is right. Ask the designer to set Document Properties > Mesh > "Smooth & slower". rhino3dm cannot store that setting in the file. `BrepFace.SetMesh` exists: finished display meshes could be saved with the file (not tried).
 - Small beads between neighbouring blue stone holders are only blended. In Ring V2 the designer filled those gaps with a clean, flat bridge. This is a visible difference.
 - Ring V2's stones are about 6% larger. Not changed automatically; there is a size field per stone group.
 - A few creased spots remain on seams at tiny sharp features.
 - About a quarter of the NURBS surfaces have a tiny fold just outside their trimmed border. Harmless so far, but a suspect if an edit in Rhino fails.
-- On the previous file (v2), 1 of 36 random edits gave an invalid solid and one ball cut was 0.23 mm3 off.
+- Now and then an edit fails: v5 1 of 18, v4 1 of 18, v3 the same spot, v2 1 of 36 (and one ball cut 0.23 mm3 off). All known spots are on the side or bottom of the band.
 
 ---
 
@@ -255,6 +253,10 @@ Each Rhino solid is read exactly into OpenCascade, finished with real CAD operat
 | Metal inside the stones (about 12%) | Cut seats **after** smoothing (`seats.py`). Cutting before wore the prong tips off the stone. |
 | Roughness on untouched faces | Fine input meshes, `_settle`, `originals.restore` |
 | "Stretched cloth" look in our viewer | Mostly the viewer guessing shading from triangles; now true directions (`shading.py`) |
+| Streaks on plain NURBS areas | Points of the true shape every 0.04 mm plus known directions in the fit (`_samples`, `_align`) |
+| Dark patches when a finished file is opened in the page | Smaller triangles where the light needs them (`tessellate._finer`) |
+| Bump where the stone row ends on the band | Take the step out of both parts **before** the smoothing (`part_ends.py`) and tell `restore` the new shape |
+| Leaning shared prongs | Centre from the cut's area, cut square to the middle of the stones' directions |
 | Hole in the preview while the file was fine | `_untangle` and `_fill_lost` in `tessellate.py` |
 | Old suggested prong heights remembered by the browser | Suggested values are marked `data-auto` and not stored |
 | No metal visible when opening a SubD file | `parser._subd_mesh` |
@@ -276,6 +278,12 @@ Each Rhino solid is read exactly into OpenCascade, finished with real CAD operat
 | Stiffer fitting, or forcing neighbours to the same slope | No calmer surface, up to 0.09 mm less accurate |
 | Threads for the closest-point search | No faster |
 | Smoothing the finished file with Rhino's own tools (calculated, not tried in Rhino) | `Smooth` opens gaps up to 0.04 mm; `Rebuild` and `FitSrf` about 0.13 mm and more ripple |
+| Directions in the fit without extra points, with a high weight (`reach` 0.15 to 0.4) | Worse between the points: up to 9 and 30 degrees at 99 and 99.9% |
+| Choosing control points with the directions switched on | Three times the control points |
+| Adding seam points once more after `untangle` | New crossings, a gap of 0.09 mm in one case |
+| Rounding the small prongs twice (`round_beads`, then `castle.py`) | Thin, pointed, uneven prongs and half-filled slits |
+| Only raising the height of the small prongs | Slanted tips like a fin: the raw tops slope. Take the outline lower, add a straight piece, then the dome |
+| Smoothing the row end more strongly instead of blending it | Not tried on purpose: it would also soften the grooves and stones beside it |
 | Rhino.Compute | Not needed so far. About $0.10 per core-hour. The free Rhino trial would do for a local comparison. |
 
 ### 6.3 Short history
@@ -286,7 +294,8 @@ Each Rhino solid is read exactly into OpenCascade, finished with real CAD operat
 4. 2026-12-29: looked into the "stretched cloth" look; mostly the viewer.
 5. 2026-12-29 and 30: multi-solid route on its own branch (`ba268c0`, `358647b`).
 6. 2026-12-30: untouched surfaces kept exactly on `version1.0`. It brought in the leaning prongs, noticed only while writing this file.
-7. 2026-12-30: two new comments, Section 2.
+7. 2026-12-30: two new comments and the leaning prongs fixed on `version1.0` (Section 2).
+8. 2026-12-30, evening: roughness on plain areas fixed, in the NURBS fit and in the page (Section 2.4).
 
 ---
 
@@ -311,63 +320,65 @@ Each Rhino solid is read exactly into OpenCascade, finished with real CAD operat
 .\.venv\Scripts\uvicorn.exe app.main:app --port 8000
 ```
 
-**Tests:** 114 on `version1.0`, 127 on `version2.0-multisolid`. Run them in groups at the same time; the whole suite takes several minutes:
+**Tests:** 137 on `version1.0`, 127 on `version2.0-multisolid`. Run them in groups at the same time; the whole suite takes several minutes:
 ```powershell
-.\.venv\Scripts\python.exe -m pytest -q tests/test_audit_fixes.py tests/test_castle.py tests/test_rhino_version.py tests/test_viewer_api.py
+.\.venv\Scripts\python.exe -m pytest -q tests/test_audit_fixes.py tests/test_castle.py tests/test_part_ends.py tests/test_prong_tips.py tests/test_rhino_version.py tests/test_viewer_api.py
 .\.venv\Scripts\python.exe -m pytest -q tests/test_pipeline.py tests/test_tessellate.py tests/test_quad_layout.py tests/test_surface_fit.py tests/test_surgical_nurbs.py
 .\.venv\Scripts\python.exe -m pytest -q tests/test_originals.py tests/test_mesh_to_nurbs.py tests/test_analysis.py tests/test_preview_payload.py tests/test_refine.py
 ```
-A test that waits for a NURBS job has a 90-second limit and can fail when the computer is busy. Run it alone before believing it.
+The two slow cases in `tests/test_mesh_to_nurbs.py` each take almost 4 minutes alone and give up after 4 minutes of waiting, so run that file when nothing else is running.
 
 **Measuring kit** (in `.cache/handoff/`, only on this computer, not in git):
 ```powershell
-.\.venv\Scripts\python.exe .cache\handoff\tools.py step v3        # table of Section 2.1
-.\.venv\Scripts\python.exe .cache\handoff\tools.py heights v3     # table of Section 2.2
-.\.venv\Scripts\python.exe .cache\handoff\tools.py lean v3        # leaning prongs, Section 2.3
-.\.venv\Scripts\python.exe .cache\handoff\tools.py pictures v3    # raw, v2, v3 and Ring V2 side by side
+.\.venv\Scripts\python.exe .cache\handoff\tools.py step v4        # table of Section 2.1
+.\.venv\Scripts\python.exe .cache\handoff\tools.py heights v4     # table of Section 2.2
+.\.venv\Scripts\python.exe .cache\handoff\tools.py lean v4        # leaning prongs, Section 2.3
+.\.venv\Scripts\python.exe .cache\handoff\tools.py pictures v4    # raw, v2, v3 and Ring V2 side by side
 .\.venv\Scripts\python.exe .cache\handoff\tools.py mesh new1      # run the smoothing step, save it as "new1" (several minutes)
 .\.venv\Scripts\python.exe .cache\handoff\tools.py untouched new1 # are untouched faces still exact?
 .\.venv\Scripts\python.exe .cache\handoff\tools.py file some.3dm  # valid, solid, faces, edges
 .\.venv\Scripts\python.exe .cache\handoff\tools.py ringv2 some.3dm # distance to Ring V2
+.\.venv\Scripts\python.exe .cache\handoff\tools.py take some.3dm page # a saved file, turned back, as "page" for the commands above
 ```
-`mesh` takes about 4 min, the others under a minute. `ringv2` needs the saved mesh file, not the NURBS file; it is the only command not yet run from this folder. The kit holds Ring V2 already aligned to the raw ring (`ringv2.npz`), our results (`v2.npz`, `v3.npz`, `white030.npz`) and comparison pictures (`compare_step.png`, `compare_prongs.png`). `page_run.mjs` drives the real page in hidden Edge: start the server on port 8123, then `node .cache\handoff\page_run.mjs full`. It has not been run from its new place.
+`mesh` takes about 4 min, the others under a minute. `ringv2` needs the saved mesh file, not the NURBS file. The kit holds Ring V2 already aligned to the raw ring (`ringv2.npz`), our results (`v2.npz`, `v3.npz`, `v4.npz` without the preset button, `v4_page.npz` with it, `white030.npz`; `new1` is a half-way version with slanted small prongs, do not use it) and comparison pictures (`compare_v4_row_ends.png`, `compare_v4_small_prongs.png`: v2, v3, v4, Ring V2; `compare_v4_seam_lines.png`: lines of v3 and v4). `edits.py FILE.3dm`, then `edits.py go 5`, does real cuts and holes on a NURBS file. `ripple.py FILE.3dm` measures how calm the exact surfaces are (Section 2.4, about 2 min). `open_page.mjs FILE.3dm NAME PORT` opens finished files in the real page and takes pictures from fixed places: `VIEWS='[["name",[target],[eye]]]'` in mm of the file, `MORE='[["FILE2","NAME2"]]'` for more files. `page_run.mjs` drives the real page in hidden Edge: start the server on port 8123, then `node .cache\handoff\page_run.mjs full 8123`. It works from there and takes about 15 min (21 when tests run beside it). Its tab must stay visible: a browser pauses hidden tabs, and Edge once opened extension pages in front of it, so the NURBS step never started. The script now switches extensions off. The same can happen to a user who changes tabs while waiting: the NURBS step then starts when they come back.
 
 **Files made for the designer** (in `.cache/`, not in git)
 
 | File | What |
 |---|---|
-| `ring_for_designer_rhino5_v3.3dm` | newest one-solid result, with exact untouched surfaces, but with the leaning prongs (2.3) |
+| `ring_for_designer_rhino5_v5.3dm` | **newest**: as v4, but calm surfaces without streaks |
+| `ring_for_designer_rhino5_v4.3dm` | smooth row ends, higher small prongs, straight shared prongs; fine streaks |
+| `ring_for_designer_rhino5_v3.3dm` | exact untouched surfaces, but leaning prongs and the bump |
 | `ring_for_designer_rhino5_v2.3dm` | the one before |
 | `ring_multisolid_rhino5.3dm` | multi-solid result |
 
-**Before calling a change done:** run the tests; run the whole ring once; check valid, solid, face count, `untouched`, `step`, `heights`; look at pictures from several sides; save a new numbered file for the designer; update this file. Compare the new pictures with v2 as well as with the raw file and Ring V2: that is how the leaning prongs were finally noticed.
+**Before calling a change done:** run the tests; run the whole ring once; check valid, solid, face count, `untouched`, `step`, `heights`; run `ripple.py`; open the finished file in the page and look at it from several sides, also from the inside; save a new numbered file for the designer; update this file. Compare the new pictures with v2 as well as with the raw file and Ring V2: that is how the leaning prongs were finally noticed.
 
 ---
 
 ## 9. What to do next
 
 **First**
-1. Fix the leaning prongs (2.3), add a test, run all tests.
-2. Comment 2.1: blend the ends of the stone row, and look for other such steps.
-3. Comment 2.2: raise the small prongs, as a new default.
-4. Make a new file for the designer and show before and after pictures of exactly these spots.
+1. Hear what the user and the designer say about `ring_for_designer_rhino5_v5.3dm`: row ends, height of the small prongs, calm surfaces.
+2. Bring the row ends and the small-prong height to `version2.0-multisolid` (see also 6).
+3. Fewer lines. How the ring is divided into faces is partly chance: it starts with about 150 regions, and every region that cannot be laid out flat is cut in half, up to 9 times. The same method gives 195 faces for the v3 shape without the preset button and 211 to 224 for v4. Two ideas, not tried: cut a failing region where it fails instead of in the middle; or divide the ring in two or three ways and keep the one with the least line.
 
 **Then, most useful first**
-5. Fill the gaps between neighbouring blue stone holders with a clean bridge, as in Ring V2.
-6. Have the designer open the files in Rhino 5 and try normal edits: one closed polysurface? cut, hole, added piece, fillet? Which do they prefer, one solid or multi-solid?
-7. Bring both comments to `version2.0-multisolid`, and merge the two branches so one program offers both routes.
-8. Test other rings. One ring proves little for a product to be sold.
-9. Try the Gemini helper with a real key. It could also look at before and after pictures and point out bumps like 2.1.
-10. Speed: each route takes 5 to 7 minutes.
-11. For selling: storing jobs, several users, running on a server (Docker image not tested with the current code), licence check of all parts.
+4. Fill the gaps between neighbouring blue stone holders with a clean bridge, as in Ring V2.
+5. Have the designer open the files in Rhino 5 and try normal edits: one closed polysurface? cut, hole, added piece, fillet? Which do they prefer, one solid or multi-solid?
+6. Merge the two branches so one program offers both routes.
+7. Test other rings. One ring proves little for a product to be sold.
+8. Try the Gemini helper with a real key. It could also look at before and after pictures and point out bumps like 2.1.
+9. Speed, now about 9 to 14 min. In `surface_fit._Planner.plan` every round of splitting lays out all 200 regions again although only a few changed. Keeping the ones whose border did not change should give exactly the same result much faster (not tried).
+10. For selling: storing jobs, several users, running on a server (Docker image not tested with the current code), licence check of all parts.
 
 ---
 
 ## 10. Open questions
 
 For the user:
-1. How high should the small prongs be: level with the stone's table, or a little above it?
-2. Which file were the two pictures taken from (v2, v3, or a new run)?
+1. Is the new height of the small prongs right (a little above the table)?
+2. Should the blue stones' prongs also go up a little (ours 0.44 mm, Ring V2 about 0.50)?
 3. One solid or multi-solid as the main product, or both?
 
 For the designer:

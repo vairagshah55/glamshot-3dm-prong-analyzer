@@ -135,3 +135,107 @@ def test_corner_between_nearly_parallel_seams_is_opened():
     assert all(np.array_equal(nodes[-2 - i]["pos"], e) for i, e in enumerate(ends))
     assert abs(nodes[-1]["pos"][2] - top) < 1e-6                                    # still on the metal
     assert abs(nodes[-1]["pos"][0]) < 0.6                                           # a small slide, not a new layout
+
+
+def ridge(a, b):
+    """A torus with a low step winding around it, plain elsewhere: (points, directions) for the two angles."""
+    def at(a, b):
+        d = (b - a + np.pi) % (2 * np.pi) - np.pi
+        r = 0.8 + 0.04 * np.tanh(d / 0.05) * np.exp(-(d / 0.7) ** 2)
+        return np.stack([(2 + r * np.cos(b)) * np.cos(a), (2 + r * np.cos(b)) * np.sin(a), r * np.sin(b)], -1)
+    h = 1e-5
+    n = np.cross(at(a + h, b) - at(a - h, b), at(a, b + h) - at(a, b - h))
+    return at(a, b), n / np.linalg.norm(n, axis=-1, keepdims=True)
+
+
+def angles(P):
+    return np.arctan2(P[:, 1], P[:, 0]), np.arctan2(P[:, 2], np.hypot(P[:, 0], P[:, 1]) - 2)
+
+
+def test_plain_areas_stay_calm_between_the_mesh_points(monkeypatch):
+    """Regression: the step needs control points close together, and they run on through the plain areas, where the mesh has
+    only few points. Nothing held the surface in between, and it wobbled there: streaks on polished metal."""
+    V, q = torus(480, 200)
+    V = ridge(*np.divmod(np.arange(len(V)), 200) * np.array([[2 * np.pi / 480], [2 * np.pi / 200]]))[0]
+    V, F = sf._decimate(V, tris(q), 9000)
+    V, N = ridge(*angles(V))
+    V = V.astype(np.float32).astype(float)                          # a .3dm keeps mesh points at single precision
+    kept, build = [], sf._to_brep
+    monkeypatch.setattr(sf, "_to_brep", lambda curves, nodes, charts: kept.extend(charts) or build(curves, nodes, charts))
+    brep, info = sf.fit_brep(V, F, N=N)
+    assert brep.IsValid and brep.IsSolid and info["m2n"].max() < 0.02
+    off = []
+    for c in kept:
+        T = c.uv[c.T[c.inside[c.T].all(1)]]
+        uv = np.vstack([np.einsum("k,tkd->td", w, T) for w in ([1 / 3] * 3, [4 / 6, 1 / 6, 1 / 6], [1 / 6, 1 / 6, 4 / 6])])
+        a, b = angles(c.at(uv))
+        plain = np.abs((b - a + np.pi) % (2 * np.pi) - np.pi) > 0.3
+        off.append(np.degrees(np.arccos(np.clip((c.normals(uv) * ridge(a, b)[1]).sum(1), -1, 1)))[plain])
+    off = np.concatenate(off)
+    assert np.percentile(off, 50) < 0.06 and np.percentile(off, 90) < 0.2          # were 0.11 and 0.30 degrees
+
+
+def test_the_smoothing_steps_true_directions_reach_the_fit(tmp_path, monkeypatch):
+    """The finished mesh knows the exact direction of the surface at its points. The NURBS step has to use it, turned back
+    together with a ring that was laid flat."""
+    from app import exporter, shading
+    V, q = torus(60, 24)
+    n = V - np.stack([4 * V[:, 0], 4 * V[:, 1], 0 * V[:, 0]], 1) / np.hypot(V[:, 0], V[:, 1])[:, None]
+    n = n + 0.05 * np.array([1.0, 0, 0])                            # slightly different from what the triangles suggest
+    n /= np.linalg.norm(n, axis=1, keepdims=True)
+    turn = trimesh.transformations.rotation_matrix(0.7, [1, 2, 3], [0.5, 0, 0])
+    m = shading.moved(shading.attach(trimesh.Trimesh(V, tris(q), process=False), n), turn)
+    f = rhino3dm.File3dm()
+    f.Settings.ModelUnitSystem = rhino3dm.UnitSystem.Millimeters
+    f.Objects.AddMesh(exporter.to_rhino_mesh(m, 1.0))
+    f.Write(str(tmp_path / "mesh.3dm"), 5)
+    class Seen(Exception):
+        pass
+    got = {}
+    def spy(V, F, **k):
+        got.update(V=np.array(V), **k)
+        raise Seen
+    monkeypatch.setattr(sf, "fit_brep", spy)
+    monkeypatch.setattr(m2n, "_quad_breps", spy)
+    with pytest.raises(Exception):
+        m2n.convert_3dm(str(tmp_path / "mesh.3dm"), str(tmp_path / "out.3dm"), rhino_version=5, lay_flat_xform=turn)
+    assert np.abs(got["V"] - V).max() < 1e-5
+    assert np.abs(got["N"] - n).max() < 1e-3
+
+
+def _two_flat_faces(line):
+    """Two flat 4 x 1 surfaces that share the seam `line` (points with z = 0)."""
+    class Flat:
+        def __init__(self, uv):
+            self.line_uv, self.size = {0: uv.copy()}, np.array([4.0, 1.0])
+        at = staticmethod(lambda uv, du=0, dv=0: np.c_[uv, np.zeros(len(uv))])
+        pull = staticmethod(lambda uv, Q, rounds=4: Q[:, :2].copy())
+    c = {"nodes": ("a", "b"), "left": 0, "right": 1, "line": line, "x": np.arange(len(line), dtype=float)}
+    return sf._Seams([c], {"a": {}, "b": {}}, [Flat(line[:, :2]), Flat(line[:, :2])], lambda P: (P, None))
+
+
+def test_a_seam_with_crowded_points_keeps_its_shape():
+    """Regression: two points almost on top of each other had the whole seam smoothed. That straightened a real bend near its
+    end and pushed the seam across its neighbour."""
+    bend = lambda x: np.c_[x, 0.5 + 0.3 * np.tanh((x - 3.5) / 0.12), np.zeros(len(x))]
+    step = np.full(40, 0.1)
+    step[17:24] = 0.08, 0.05, 0.025, 0.01, 0.025, 0.05, 0.08
+    x = np.r_[0, np.cumsum(step)] * 4 / step.sum()
+    seams = _two_flat_faces(bend(x))
+    seams.meet(0)
+    assert seams.crowded() == {0} and not seams.tangled()
+    assert seams.untangle() == 0
+    assert not seams.crowded()
+    Q = seams.Q[seams.curves[0]["pid"]]
+    path = bend(np.linspace(0, 4, 4001))
+    assert np.linalg.norm(Q[:, None] - path[None], axis=2).min(1).max() < 0.01                      # was 0.04
+
+
+def test_a_seam_that_loops_back_is_still_smoothed():
+    x = np.linspace(0, 4, 41)
+    line = np.c_[x, np.full(41, 0.5), np.zeros(41)]
+    line[20, 0] = line[23, 0]
+    seams = _two_flat_faces(line)
+    seams.meet(0)
+    assert seams.tangled() == {0}
+    assert seams.untangle() == 0 and not seams.tangled()

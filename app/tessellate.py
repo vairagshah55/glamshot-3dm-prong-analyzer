@@ -11,9 +11,10 @@ import rhino3dm
 from OCP import collections as _C
 TColgp_Array2OfPnt, TColgp_Array1OfPnt, TColgp_Array1OfPnt2d = _C.Array2_gp_Pnt, _C.Array1_gp_Pnt, _C.Array1_gp_Pnt2d
 TColStd_Array2OfReal, TColStd_Array1OfReal, TColStd_Array1OfInteger = _C.Array2_double, _C.Array1_double, _C.Array1_int
+from OCP.IMeshTools import IMeshTools_Parameters
 from OCP.Geom import Geom_BSplineSurface, Geom_BSplineCurve
 from OCP.Geom2d import Geom2d_BSplineCurve
-from OCP.gp import gp_Pnt, gp_Pnt2d, gp_Vec
+from OCP.gp import gp_Pnt, gp_Pnt2d, gp_TrsfForm, gp_Vec
 from OCP.BRep import BRep_Builder, BRep_Tool
 from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge, BRepBuilderAPI_MakeFace, BRepBuilderAPI_Sewing
 from OCP.ShapeFix import ShapeFix_Face
@@ -242,7 +243,71 @@ def _fill_lost(shape, deflection: float, angle: float) -> int:
     return lost
 
 
-def _extract(shape) -> trimesh.Trimesh | None:
+def _surface_of(face):
+    """The face's surface as an originals.Surface (many points at once), or None when it is of another kind."""
+    from .originals import Surface
+    g = BRep_Tool.Surface_s(face)
+    if not isinstance(g, Geom_BSplineSurface):
+        return None
+    nu, nv, rational = g.NbUPoles(), g.NbVPoles(), g.IsURational() or g.IsVRational()
+    cv = np.ones((nu, nv, 4))
+    for i in range(nu):
+        for j in range(nv):
+            q = g.Pole(i + 1, j + 1)
+            w = g.Weight(i + 1, j + 1) if rational else 1.0
+            cv[i, j] = q.X() * w, q.Y() * w, q.Z() * w, w
+    ku = np.repeat([g.UKnot(i + 1) for i in range(g.NbUKnots())], [g.UMultiplicity(i + 1) for i in range(g.NbUKnots())])
+    kv = np.repeat([g.VKnot(i + 1) for i in range(g.NbVKnots())], [g.VMultiplicity(i + 1) for i in range(g.NbVKnots())])
+    return Surface.of(cv, ku, kv, g.UDegree(), g.VDegree())
+
+
+def _finer(surf, uv, X, N, T, off: float, turn_deg: float = 1.5, most: int = 200000):
+    """The triangles T of one face cut smaller where the surface between two points faces another way than those points
+    suggest, or lies more than `off` beside them: light is drawn from the points alone, and a big triangle that reaches
+    from a rounded edge into a plain area would carry the edge's shine far across it. Edges on the border of the face stay,
+    so neighbouring faces still meet. Returns (points, directions, triangles)."""
+    limit = 2.0 * np.sin(np.radians(turn_deg) / 2.0)
+    fine = np.empty(0, np.int64)                                    # edges known to be good, as one number each
+    big = np.int64(1) << 31
+    for _ in range(10):
+        side = np.sort(np.stack([T, np.roll(T, -1, 1)], 2).reshape(-1, 2), 1).astype(np.int64)
+        key, back, count = np.unique(side[:, 0] * big + side[:, 1], return_inverse=True, return_counts=True)
+        a, b = key // big, key % big
+        ask = np.where((count == 2) & ~np.isin(key, fine, assume_unique=True))[0]
+        ask = ask[np.linalg.norm(X[a[ask]] - X[b[ask]], axis=1) > 6.0 * off]
+        if not len(ask) or len(T) > most:
+            break
+        mid = (uv[a[ask]] + uv[b[ask]]) / 2
+        P, du, dv = surf.at(mid)
+        n = np.cross(du, dv)
+        n /= np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-300)
+        flat = N[a[ask]] + N[b[ask]]
+        flat /= np.maximum(np.linalg.norm(flat, axis=1, keepdims=True), 1e-300)
+        n = n * np.sign((n * flat).sum(1))[:, None]
+        cut = (np.linalg.norm(n - flat, axis=1) > limit) | (np.linalg.norm(P - (X[a[ask]] + X[b[ask]]) / 2, axis=1) > off)
+        if not cut.any():
+            break
+        fine = np.union1d(fine, key[ask[~cut]])
+        new = np.full(len(key), -1)
+        new[ask[cut]] = len(X) + np.arange(int(cut.sum()))
+        uv, X, N = np.vstack([uv, mid[cut]]), np.vstack([X, P[cut]]), np.vstack([N, n[cut]])
+        m = new[back.reshape(-1, 3)]                                # new point on each side of every triangle, or -1
+        k = (m >= 0).sum(1)
+        out = [T[k == 0]]
+        for want in (1, 2):                                         # turn the triangle so that its first side(s) are cut
+            t, h = T[k == want], m[k == want]
+            r = (h >= 0).argmax(1) if want == 1 else ((h < 0).argmax(1) + 1) % 3
+            i = np.arange(len(t))[:, None], (r[:, None] + np.arange(3)) % 3
+            (p, q, s), (x, y, _) = t[i].T, h[i].T
+            out += ([np.stack([p, x, s], 1), np.stack([x, q, s], 1)] if want == 1 else
+                    [np.stack([x, q, y], 1), np.stack([p, x, y], 1), np.stack([p, y, s], 1)])
+        (p, q, s), (x, y, z) = T[k == 3].T, m[k == 3].T
+        T = np.vstack(out + [np.stack(t, 1) for t in ((p, x, z), (x, q, y), (z, y, s), (x, y, z))])
+    return X, N, T
+
+
+def _extract(shape, finer: float = 0.0) -> trimesh.Trimesh | None:
+    """All faces as one mesh. finer > 0: cut smaller to this accuracy, see _finer."""
     verts, tris, dirs, off = [], [], [], 0
     exp = TopExp_Explorer(shape, TopAbs_FACE)
     while exp.More():
@@ -262,6 +327,13 @@ def _extract(shape) -> trimesh.Trimesh | None:
             tris.append(np.array(t))
             BRepLib_ToolTriangulatedShape.ComputeNormals_s(face, tri)          # of the surface itself, not of the triangles
             nrm = np.array([[q.X(), q.Y(), q.Z()] for q in (tri.Normal(i).Transformed(trsf) for i in range(1, n + 1))])
+            surf = _surface_of(face) if finer and tri.HasUVNodes() and trsf.Form() == gp_TrsfForm.gp_Identity else None
+            if surf is not None:
+                uv = np.array([[q.X(), q.Y()] for q in (tri.UVNode(i) for i in range(1, n + 1))])
+                t, m = tris[-1] - off, np.nan_to_num(nrm)
+                X, m, t = _finer(surf, uv, verts[-1], m, t, finer)
+                if len(X) > n:
+                    verts[-1], tris[-1], nrm, n = X, t + off, m, len(X)
             dirs.append(shading.corners(verts[-1], tris[-1] - off, nrm))
             off += n
         exp.Next()
@@ -276,11 +348,18 @@ def _extract(shape) -> trimesh.Trimesh | None:
     return shading.attach(m, np.concatenate(dirs)[good])
 
 
-def tessellate(brep: rhino3dm.Brep, deflection: float = 0.01, angle: float = 0.3) -> trimesh.Trimesh | None:
-    """Mesh in the Brep's own units. `deflection` is the max chord error in those units."""
+def tessellate(brep: rhino3dm.Brep, deflection: float = 0.01, angle: float = 0.3, fine_light: bool = False) -> trimesh.Trimesh | None:
+    """Mesh in the Brep's own units. `deflection` is the max chord error in those units. fine_light: more triangles where
+    the picture needs them (see _finer)."""
     shape = brep_to_shape(brep)
-    BRepMesh_IncrementalMesh(shape, deflection, False, angle, True)
+    if fine_light:                                                  # few triangles inside at first; _finer adds them where needed
+        q = IMeshTools_Parameters()
+        q.Deflection, q.Angle, q.InParallel = deflection, angle, True
+        q.DeflectionInterior, q.AngleInterior = 5.0 * deflection, 1.0
+        BRepMesh_IncrementalMesh(shape, q)
+    else:
+        BRepMesh_IncrementalMesh(shape, deflection, False, angle, True)
     lost = _fill_lost(shape, deflection, angle)
     if lost:
         log.warning("[tessellate] %d of %d surfaces could not be meshed and are missing from the picture", lost, len(brep.Faces))
-    return _extract(shape)
+    return _extract(shape, 0.5 * deflection if fine_light else 0.0)

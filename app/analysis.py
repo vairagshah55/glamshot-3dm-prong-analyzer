@@ -51,12 +51,11 @@ def analyze(parts) -> dict:
         idxs = ge.associate(p.mesh, frames, n_samples=1000)
         if not idxs:
             continue
-        og, n = ge.choose_plane(frames, idxs, 0.0, "above_girdle")
-        ot, _ = ge.choose_plane(frames, idxs, 0.0, "above_table")
-        top = float((p.mesh.vertices @ n).max())
+        og, n = ge.choose_plane(frames, idxs, 0.0, "above_girdle", prong=p.mesh)
+        ot, n2 = ge.choose_plane(frames, idxs, 0.0, "above_table", prong=p.mesh)
         rnd, rad = _tip_shape(p.mesh, n)
-        items.append({"i": p.index, "h_girdle": round(top - float(og @ n), 3),
-                      "h_table": round(top - float(ot @ n), 3),
+        items.append({"i": p.index, "h_girdle": round(float(((p.mesh.vertices - og) @ n).max()), 3),
+                      "h_table": round(float(((p.mesh.vertices - ot) @ n2).max()), 3),
                       "roundness": None if rnd is None else round(rnd, 2),
                       "tip_radius": None if rad is None else round(rad, 3)})
     out = {"prongs_total": len(prongs), "prongs_matched": len(items), "gems": len(frames), "items": items}

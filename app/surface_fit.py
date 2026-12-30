@@ -14,8 +14,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import vtk
-from scipy.interpolate import make_interp_spline
-from scipy.linalg import solveh_banded
+from scipy.interpolate import PchipInterpolator, make_interp_spline
+from scipy.linalg import cho_solve_banded, cholesky_banded
 from scipy.sparse import coo_matrix, csr_matrix, diags, hstack, identity, kron
 from scipy.sparse.csgraph import connected_components
 from scipy.sparse.linalg import splu
@@ -575,8 +575,9 @@ def _basis(x, t, der=0):
     return idx, out
 
 
-def _solve_grid(H, rhs, nu, nv):
-    """Solve the symmetric fit equations of an nu x nv control grid as a band matrix (much faster than a general solve)."""
+def _grid_solver(H, nu, nv):
+    """Solver for the symmetric fit equations of an nu x nv control grid, as a band matrix (much faster than a general
+    one). Called with a right-hand side as often as needed."""
     order = np.arange(nu * nv).reshape(nu, nv)
     order = order.ravel() if nv <= nu else order.T.ravel()          # short side innermost keeps the band narrow
     pos = np.empty(len(order), int)
@@ -588,13 +589,40 @@ def _solve_grid(H, rhs, nu, nv):
     band = int((c - r).max())
     ab = np.zeros((band + 1, len(order)))
     np.add.at(ab, (band + r - c, c), v)
-    return solveh_banded(ab, rhs[order], overwrite_ab=True, check_finite=False)[pos]
+    half = cholesky_banded(ab, overwrite_ab=True, check_finite=False)
+    return lambda rhs: cho_solve_banded((half, False), rhs[order], check_finite=False)[pos]
+
+
+def _curved(P, N, u):
+    """(points, directions) at the weights u [s, k] of every edge (k = 2) or triangle (k = 3) with corners P [m, k, 3] and
+    directions N there, bulged so that it leaves each corner along the surface (PN triangles). In one list, [m * s, 3]."""
+    m, k = P.shape[:2]
+    p = np.einsum("sk,mkd->msd", u ** 3, P)
+    q = np.einsum("sk,mkd->msd", u ** 2, N)
+    mid = 0.0
+    for i in range(k):
+        for j in range(k):
+            if i == j:
+                continue
+            d = P[:, j] - P[:, i]
+            b = P[:, i] + (d - (d * N[:, i]).sum(1)[:, None] * N[:, i]) / 3.0
+            p += 3.0 * (u[:, i] ** 2 * u[:, j])[None, :, None] * b[:, None]
+            mid = mid + b
+            if i < j:
+                t = N[:, i] + N[:, j]
+                t = t - 2.0 * ((t * d).sum(1) / np.maximum((d * d).sum(1), 1e-18))[:, None] * d
+                q += (u[:, i] * u[:, j])[None, :, None] * t[:, None]
+    if k == 3:
+        c = mid / 6.0
+        p += 6.0 * u.prod(1)[None, :, None] * (c + (c - P.mean(1)) / 2.0)[:, None]
+    return p.reshape(-1, 3), (q / np.maximum(np.linalg.norm(q, axis=2, keepdims=True), 1e-12)).reshape(-1, 3)
 
 
 class Chart:
     """One region: its flat (u, v) picture and the B-spline surface fitted over it."""
 
     seam_weight = 5.0
+    reach = 0.07             # mm: a surface turned by an angle counts as much as one that is off by the angle times this
 
     def __init__(self, V, N, F, inside, around):
         """`inside`: the region's triangles; `around`: vertex -> triangle matrix, used to look a little past the border
@@ -651,19 +679,44 @@ class Chart:
                 return True
         return False
 
-    def _samples(self):
-        """Mesh points plus the middle of every edge, lifted off the chord onto the curve its end normals suggest."""
-        e = np.unique(np.sort(np.stack([self.T, np.roll(self.T, -1, 1)], 2).reshape(-1, 2), 1), axis=0)
-        a, b, N = e[:, 0], e[:, 1], self.N[self.ids]
-        d = self.P[b] - self.P[a]
-        lift = ((d * N[a]).sum(1)[:, None] * N[a] - (d * N[b]).sum(1)[:, None] * N[b]) / 8.0
-        mid = (self.P[a] + self.P[b]) / 2 - lift
-        w = np.bincount(self.T.ravel(), np.repeat(self._fr[1], 3), len(self.P)) / 6.0
-        w = np.r_[w, (w[a] + w[b]) / 2]
-        uv, P = np.vstack([self.uv, (self.uv[a] + self.uv[b]) / 2]), np.vstack([self.P, mid])
+    def _samples(self, step: float = 0.04):
+        """Points of the smooth shape the mesh stands for, with their directions: the mesh points, and more along every
+        edge and inside every triangle so that they lie about `step` apart. Plain areas have large triangles; without
+        points in between, the control points there would have nothing to hold on to."""
+        N, T = self.N[self.ids], self.T
+        side = np.sort(np.stack([T, np.roll(T, -1, 1)], 2).reshape(-1, 2), 1)
+        e, back = np.unique(side, axis=0, return_inverse=True)
+        cuts = np.clip(np.ceil(np.linalg.norm(self.P[e[:, 0]] - self.P[e[:, 1]], axis=1) / step).astype(int), 2, 12)
+        many = cuts[back.reshape(-1, 3)].max(1)                     # parts per side of every triangle
+        area = self._fr[1] / 2.0
+        small = area / many ** 2
+        w = [np.bincount(T.ravel(), np.repeat(small, 3), len(self.P)) / 3.0]
+        beside = np.bincount(back.ravel(), np.repeat(area, 3), len(e))
+        uv, P, n, ok = [self.uv], [self.P], [N], [self.inside]
+        for m in np.unique(cuts):                                   # along the edges
+            k = np.where(cuts == m)[0]
+            x = np.arange(1, m) / m
+            u = np.stack([1 - x, x], 1)
+            p, q = _curved(self.P[e[k]], N[e[k]], u)
+            uv.append(np.einsum("sk,mkd->msd", u, self.uv[e[k]]).reshape(-1, 2))
+            P.append(p)
+            n.append(q)
+            w.append(np.repeat(beside[k] / m ** 2, m - 1))
+            ok.append(np.repeat(self.inside[e[k]].all(1), m - 1))
+        for m in np.unique(many[many > 2]):                         # inside the triangles
+            k = np.where(many == m)[0]
+            i, j = np.array([(i, j) for i in range(1, m) for j in range(1, m - i)]).T
+            u = np.stack([m - i - j, i, j], 1) / m
+            p, q = _curved(self.P[T[k]], N[T[k]], u)
+            uv.append(np.einsum("sk,mkd->msd", u, self.uv[T[k]]).reshape(-1, 2))
+            P.append(p)
+            n.append(q)
+            w.append(np.repeat(2.0 * small[k], len(u)))
+            ok.append(np.repeat(self.inside[T[k]].all(1), len(u)))
+        uv, P, n, w, ok = np.vstack(uv), np.vstack(P), np.vstack(n), np.concatenate(w), np.concatenate(ok)
+        real = ok.copy()
         # In the flat picture the overlap can come to lie on, or right beside, a different part of the region. An outside
         # point counts only where its own stretch of seam is clearly the closest one in the plane as well.
-        ok = np.r_[self.inside, self.inside[a] & self.inside[b]]
         out = np.where(~ok)[0]
         if len(out):
             seam_uv = np.vstack(list(self.line_uv.values()))
@@ -675,14 +728,13 @@ class Chart:
             di, m = cKDTree(uv[ok]).query(uv[out])
             on_top = (di < 0.08) & (np.linalg.norm(P[ok][m] - P[out], axis=1) > 0.25)
             ok[out] = (d_own < 0.7 * d_other) & ~on_top
-        real = np.r_[self.inside, self.inside[a] & self.inside[b]]
         w = w / w[ok].mean()
         if len(out):                                                # the overlap matters less the further out it is
             w[out] *= np.exp(-near / 0.08)
         # The seam itself always counts: without it a surface whose overlap was dropped runs unsupported up to its border.
-        buv, bP = self.border
+        buv, bP, bN = self.border
         m = len(bP)
-        return (np.vstack([uv[ok], buv]), np.vstack([P[ok], bP]), np.r_[w[ok], np.full(m, self.seam_weight)],
+        return (np.vstack([uv[ok], buv]), np.vstack([P[ok], bP]), np.vstack([n[ok], bN]), np.r_[w[ok], np.full(m, self.seam_weight)],
                 np.r_[real[ok], np.ones(m, bool)])
 
     def _place(self, u, s):
@@ -701,7 +753,7 @@ class Chart:
         if getattr(self, "_fitted", None) == key:                   # nothing changed since the last round
             return self
         self._fitted = key
-        self.D_uv, self.D, self.weight, self.real = self._samples()
+        self.D_uv, self.D, self.D_n, self.weight, self.real = self._samples()
         full = self.weight
         cuts = [np.linspace(0, s, max(1, int(np.ceil(s / (coarse * self.scale)))) + 1) for s in self.size]
         for step in range(8):
@@ -722,6 +774,7 @@ class Chart:
                     grew = True
             if not grew:
                 break
+        self._align(6)
         self.err = self.err[self.real]
         return self
 
@@ -752,11 +805,29 @@ class Chart:
         lam = smooth * max(1.0, len(uv) / (n[0] * n[1]))
         H = (BW @ B + lam * (Du.T @ Du + Dv.T @ Dv + 2 * Dm.T @ Dm) + 1e-11 * identity(n[0] * n[1])).tocsc()
         o = P.mean(0)
-        self.cv = (_solve_grid(H, np.asarray(BW @ (P - o)), *n) + o).reshape(n[0], n[1], 3)
+        self._eq = H, np.asarray(BW @ (P - o)), o
+        self.cv = (_grid_solver(H, *n)(self._eq[1]) + o).reshape(n[0], n[1], 3)
         self.err = np.linalg.norm(self.at(uv) - P, axis=1)
 
-    def _matrix(self, uv):
-        (i, a), (j, b) = _basis(uv[:, 0], self.t[0]), _basis(uv[:, 1], self.t[1])
+    def _align(self, rounds: int):
+        """Fit the surface to the directions known at its points as well. Control points lie closer together than the points
+        in places; with positions alone the surface is free to wobble in between, by a fraction of a micrometre, which
+        polished metal shows as streaks. Met in a few steps, starting from the surface as it is: each one takes out the part
+        of the surface's slopes that leaves the known tangent plane."""
+        uv, n = self.D_uv, self.n
+        H, rhs, o = self._eq
+        A = [self._matrix(uv, 1, 0), self._matrix(uv, 0, 1)]
+        AW = [a.T @ diags(self.weight * self.reach ** 2) for a in A]
+        solve = _grid_solver((H + AW[0] @ A[0] + AW[1] @ A[1]).tocsc(), *n)
+        for _ in range(rounds):
+            C = self.cv.reshape(-1, 3)
+            goal = [d - (d * self.D_n).sum(1)[:, None] * self.D_n for d in (a @ C for a in A)]
+            self.cv = (solve(rhs + AW[0] @ goal[0] + AW[1] @ goal[1]) + o).reshape(n[0], n[1], 3)
+        self.err = np.linalg.norm(self.at(uv) - self.D, axis=1)
+        self._eq = None                                             # large, and not needed again
+
+    def _matrix(self, uv, du=0, dv=0):
+        (i, a), (j, b) = _basis(uv[:, 0], self.t[0], du), _basis(uv[:, 1], self.t[1], dv)
         col = (i[:, :, None] * self.n[1] + j[:, None, :]).reshape(len(uv), -1)
         return csr_matrix(((a[:, :, None] * b[:, None, :]).ravel(), col.ravel(), np.arange(0, 16 * len(uv) + 1, 16)),
                           shape=(len(uv), self.n[0] * self.n[1]))
@@ -837,7 +908,7 @@ def _thicken(c, shape):
     """Closely spaced points along a seam. Both its surfaces are fitted through them, so that they cannot drift apart
     between the points the seam curve itself is drawn through."""
     x = c["x"] = np.r_[0.0, np.cumsum(np.maximum(np.linalg.norm(np.diff(c["line"], axis=0), axis=1), 1e-4))]
-    c["dense"] = shape(make_interp_spline(x, c["line"], k=3)(_between(x, DENSE)))[0]
+    c["dense"], c["dir"] = shape(make_interp_spline(x, c["line"], k=3)(_between(x, DENSE)))
     c["dense"][::DENSE] = c["line"]
 
 
@@ -845,10 +916,12 @@ class _Planner:
     """Regions, seam curves and unrolled charts. Where the curves of a region would cross in the plane, they are first
     smoothed less (narrow necks); if that does not help the region is cut in two."""
 
-    def __init__(self, V, F, limit, spacing):
+    def __init__(self, V, F, limit, spacing, N=None):
         self.V, self.F, self.spacing = V, F, spacing
         self.X, self.adj = smooth_labels(V, F, segment(V, F, limit))
         self.N = _vertex_normals(V, F)
+        if N is not None:                                           # the true directions, except where they cannot be right
+            self.N = np.where(((N * self.N).sum(1) > 0.8)[:, None], N, self.N)
         self.shape = _Shape(V, F, self.N)
         self.on_mesh = self.shape.closest
         self.around = csr_matrix((np.ones(3 * len(F)), (np.repeat(np.arange(len(F)), 3), F.ravel())), shape=(len(F), len(V)))
@@ -894,7 +967,7 @@ class _Planner:
                              K, len(curves), attempt, opened, min(a for a, _ in _corners(curves).values()))
                     for ch in charts:
                         P = np.vstack([curves[i]["dense"] for i in ch.line_uv])
-                        ch.border = ch.locate(P), P
+                        ch.border = ch.locate(P), P, np.vstack([curves[i]["dir"] for i in ch.line_uv])
                     return curves, nodes, charts
             log.info("[surface-fit] round %d: %d of %d regions need splitting", attempt + 1, len(todo), K)
             self.split(todo)
@@ -933,10 +1006,10 @@ class _Seams:
 
     def meet(self, rounds: int = 3) -> float:
         """Move every seam point to the average of its surfaces' closest points (rounds=0: of its surfaces at the place
-        the flat pictures give it, where trims can never cross). Returns the largest gap left."""
-        if not rounds:
+        the flat pictures give it, where trims can never cross; -1: leave it, only measure). Returns the largest gap left."""
+        if rounds < 1:
             S = [ch.at(ch.puv) for ch in self.charts]
-            self.Q = self._mean(S)
+            self.Q = self._mean(S) if not rounds else self.Q
         for _ in range(rounds):
             for ch in self.charts:
                 ch.puv = ch.pull(ch.puv, self.Q[ch.pid])
@@ -990,6 +1063,15 @@ class _Seams:
             now.meet(0)
         return now
 
+    def crowded(self) -> set:
+        """Curves with two points almost on top of each other: a small shift more and they would loop back."""
+        out = set()
+        for i, c in enumerate(self.curves):
+            ln = np.linalg.norm(np.diff(self.Q[c["pid"]], axis=0), axis=1)
+            if ln.min() < 0.15 * np.median(ln):
+                out.add(i)
+        return out
+
     def tangled(self) -> set:
         """Curves that loop back on themselves, or belong to a surface whose finished trim curves cross. Rhino's own
         validity check accepts such curves, but later edits (booleans, offsets) fail on them."""
@@ -997,7 +1079,7 @@ class _Seams:
         for i, c in enumerate(self.curves):
             d = np.diff(self.Q[c["pid"]], axis=0)
             ln = np.linalg.norm(d, axis=1)
-            if ((d[1:] * d[:-1]).sum(1) < 0.2 * ln[1:] * ln[:-1]).any() or ln.min() < 0.15 * np.median(ln):
+            if ((d[1:] * d[:-1]).sum(1) < 0.2 * ln[1:] * ln[:-1]).any():
                 out.add(i)
         for ch in self.charts:
             ends = []
@@ -1015,25 +1097,38 @@ class _Seams:
 
     def untangle(self, rounds: int = 12) -> int:
         """Even out tangled curves until none is left. Returns how many could not be fixed."""
-        for k in range(rounds):
-            bad = self.tangled()
-            if not bad:
-                return 0
-            for i in bad:
-                pid = self.curves[i]["pid"]
+        best = before = None
+        for k in range(rounds + 1):
+            bad, close = self.tangled(), self.crowded()
+            if best is None or (len(bad), len(close)) < best[0]:
+                best = (len(bad), len(close)), self.Q.copy(), [ch.puv.copy() for ch in self.charts]
+            if not bad and (not close or close == before) or k == rounds:       # fine, or as even as it gets
+                break
+            before = close
+            for i in bad | close:
+                c = self.curves[i]
+                pid, x = c["pid"], c["x"]
                 P = self.Q[pid]
-                for _ in range(2 + k):
-                    P[1:-1] = 0.5 * P[1:-1] + 0.25 * (P[:-2] + P[2:])
-                self.Q[pid[1:-1]] = self.shape(P[1:-1])[0]
+                s = np.r_[0.0, np.cumsum(np.maximum(np.linalg.norm(np.diff(P, axis=0), axis=1), 1e-6))]
+                def even(A):
+                    if i in bad:                                    # smooth the line itself
+                        for _ in range(2 + k):
+                            A[1:-1] = 0.5 * A[1:-1] + 0.25 * (A[:-2] + A[2:])
+                        return A
+                    # only its points are badly spread: slide them along the line, which keeps its shape
+                    return PchipInterpolator(s, A)(x / x[-1] * s[-1])
+                self.Q[pid[1:-1]] = self.shape(even(P)[1:-1])[0]
                 for side in ("left", "right"):                      # start the closest-point search from evened-out (u, v)
-                    ch = self.charts[self.curves[i][side]]
+                    ch = self.charts[c[side]]
                     j = np.searchsorted(ch.pid, pid)
-                    uv = ch.puv[j]
-                    for _ in range(2 + k):
-                        uv[1:-1] = 0.5 * uv[1:-1] + 0.25 * (uv[:-2] + uv[2:])
-                    ch.puv[j[1:-1]] = uv[1:-1]
+                    ch.puv[j[1:-1]] = even(ch.puv[j])[1:-1]
             self.meet()
-        return len(self.tangled())
+        if (len(bad), len(close)) != best[0]:                       # a later round made it worse again
+            self.Q = best[1]
+            for ch, uv in zip(self.charts, best[2]):
+                ch.puv = uv
+            self.meet(-1)
+        return best[0][0]
 
     def store(self):
         """Write the result back to the curves, corners and surfaces."""
@@ -1085,10 +1180,11 @@ def _to_brep(curves, nodes, charts):
     return brep3dm._assemble(verts, edges, c2, c3, surfs, trims, loops, faces)
 
 
-def fit_brep(V: np.ndarray, F: np.ndarray, limit: float = 3.0, tol: float = 0.004, spacing: float = 0.08, workers: int = 5):
-    """(rhino3dm Brep, info) for a closed, outward-facing triangle mesh."""
+def fit_brep(V: np.ndarray, F: np.ndarray, limit: float = 3.0, tol: float = 0.004, spacing: float = 0.08, workers: int = 5, N=None):
+    """(rhino3dm Brep, info) for a closed, outward-facing triangle mesh. N: true directions of the shape at its points,
+    when known (otherwise estimated from the triangles)."""
     V, F = np.asarray(V, float), np.asarray(F, np.int64)
-    planner = _Planner(V, F, limit, spacing)
+    planner = _Planner(V, F, limit, spacing, N)
     with ThreadPoolExecutor(workers) as ex:
         for attempt in range(5):
             curves, nodes, charts = planner.plan(ex)

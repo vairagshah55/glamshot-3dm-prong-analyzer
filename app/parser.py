@@ -112,6 +112,20 @@ def _subd_mesh(geom, scale) -> trimesh.Trimesh | None:
     return _rh_mesh_to_trimesh(cage, scale) if cage is not None else None
 
 
+def _fitted(brep) -> bool:
+    """Is this metal that was already finished here: many free-form faces with dense control points? Its large faces hold
+    rounded edges and plain areas at once and need more triangles to be shown as they are. CAD parts are meshed as ever."""
+    if len(brep.Faces) < 20:
+        return False
+    n = 0
+    for i in range(len(brep.Faces)):
+        s = brep.Faces[i].UnderlyingSurface().ToNurbsSurface()      # from a file it comes as a plain Surface, whatever it is
+        if s is None or s.IsRational or s.OrderU != 4 or s.OrderV != 4:
+            return False
+        n += s.Points.CountU * s.Points.CountV
+    return n > 1000 * len(brep.Faces)
+
+
 def geometry_to_mesh(geom, scale) -> tuple[trimesh.Trimesh | None, bool]:
     """Return (mesh in mm, native_mesh_flag). Uses cached render meshes for Breps/Extrusions."""
     if isinstance(geom, rhino3dm.Mesh):
@@ -129,7 +143,7 @@ def geometry_to_mesh(geom, scale) -> tuple[trimesh.Trimesh | None, bool]:
         # No (or incomplete) cached render meshes ("Save Small" file): tessellate the whole NURBS Brep with OpenCascade.
         try:
             from . import tessellate
-            t = tessellate.tessellate(geom, TESS_DEFLECTION_MM / scale)
+            t = tessellate.tessellate(geom, TESS_DEFLECTION_MM / scale, fine_light=_fitted(geom))
             if t is not None:
                 t.vertices *= scale
                 return t, False
@@ -335,7 +349,7 @@ def fine_meshes(path: str, model, parts: list, scale: float) -> dict:
     return out
 
 
-CACHE_VERSION = 2            # bump when tessellation/classification-relevant meshing changes
+CACHE_VERSION = 3            # bump when tessellation/classification-relevant meshing changes
 CACHE_DIR = os.environ.get("PRONG_CACHE_DIR", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".cache"))
 
 

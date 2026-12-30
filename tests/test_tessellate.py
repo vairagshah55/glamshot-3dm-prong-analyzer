@@ -3,7 +3,7 @@ import numpy as np
 import pytest
 import rhino3dm
 
-from app import parser, tessellate
+from app import parser, shading, tessellate
 from app.exporter import to_rhino_mesh
 
 
@@ -97,3 +97,48 @@ def test_surface_the_mesher_gave_up_on_is_tried_again():
     assert tessellate._extract(shape).area < 21.9
     assert tessellate._fill_lost(shape, 0.01, 0.3) == 0
     assert tessellate._extract(shape).area == pytest.approx(22.0)
+
+
+def test_finished_metal_is_drawn_with_the_light_of_its_true_surface():
+    """Regression: a large face holding a rounded edge and a plain area got triangles reaching from one into the other. The
+    edge's shine was drawn far across the plain area although the surface was fine."""
+    from app import surface_fit as sf
+    from tests.test_surface_fit import angles, ridge, tris, torus
+    V, q = torus(240, 100)
+    V = ridge(*np.divmod(np.arange(len(V)), 100) * np.array([[2 * np.pi / 240], [2 * np.pi / 100]]))[0]
+    brep, _ = sf.fit_brep(V, tris(q))
+    def wrong(m):
+        """How far the drawn light is off in the middle of the triangles: average over the metal, in degrees."""
+        n = m.metadata[shading.KEY].astype(float).sum(1)
+        n /= np.linalg.norm(n, axis=1, keepdims=True)
+        true = ridge(*angles(m.triangles_center))[1]
+        return np.average(np.degrees(np.arccos(np.clip((n * true).sum(1), -1, 1))), weights=m.area_faces)
+    plain, fine = tessellate.tessellate(brep), tessellate.tessellate(brep, fine_light=True)
+    assert wrong(fine) < 0.5 * wrong(plain)
+    assert abs(fine.volume - plain.volume) < 0.005 * plain.volume
+    edges = np.sort(fine.edges, axis=1)
+    assert len(fine.edges_unique) < 1.02 * len(edges) / 2           # cut triangles still share their edges: no cracks
+    assert not parser._fitted(brep)                                 # only two or three faces: treated like any CAD part
+
+
+def test_only_finished_metal_gets_the_finer_picture(tmp_path):
+    """Regression: read from a file, a surface no longer says that it is a NURBS surface, and no finished file was ever
+    recognised. So the faces here come from saved files."""
+    from app import surface_fit as sf
+    from tests.test_surface_fit import tris, torus
+    def saved(brep):
+        f = rhino3dm.File3dm()
+        f.Objects.AddBrep(brep)
+        f.Write(str(tmp_path / "x.3dm"), 5)
+        b = rhino3dm.File3dm.Read(str(tmp_path / "x.3dm")).Objects[0].Geometry
+        return [b.Faces[i] for i in range(len(b.Faces))]
+    many = lambda faces, n: type("Brep", (), {"Faces": (faces * n)[:n]})()
+    V, q = torus(240, 100)
+    fitted = saved(sf.fit_brep(V, tris(q))[0])
+    points = lambda s: s.Points.CountU * s.Points.CountV
+    dense = [f for f in fitted if points(f.UnderlyingSurface().ToNurbsSurface()) > 1000]
+    assert dense and parser._fitted(many(dense, 25))
+    assert not parser._fitted(many(dense, 5))                       # a CAD part with a few free-form faces
+    ball = saved(rhino3dm.Sphere(rhino3dm.Point3d(0, 0, 0), 1.0).ToBrep())
+    assert not parser._fitted(many(ball, 25))
+    assert not parser._fitted(type("Brep", (), {"Faces": dense * 25 + ball})())

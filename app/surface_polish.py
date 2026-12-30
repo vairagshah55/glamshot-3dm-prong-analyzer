@@ -14,7 +14,7 @@ import vtk
 from scipy import ndimage
 from vtk.util import numpy_support as vn
 
-from . import castle, extend as ext, nurbs_polish as npol, originals, seats, shading, trimmer
+from . import castle, extend as ext, nurbs_polish as npol, originals, part_ends, seats, shading, trimmer
 from .logging_setup import get_logger
 
 log = get_logger()
@@ -559,6 +559,7 @@ def unify_and_smooth(
     retainer_heights: list | None = None,
     cut_seats: bool = False,
     original_surfaces: list | None = None,
+    blend_ends: bool = True,
 ) -> tuple[trimesh.Trimesh, dict]:
     """Merge all metal -> remove overshoots (bores & excess boxy retainers) -> SDF smooth joins/edges/walls
     -> clamp bores & gems -> extract watertight smooth mesh with volume-preserving WindowedSinc polish.
@@ -568,6 +569,8 @@ def unify_and_smooth(
 
     original_surfaces: [(Rhino geometry, mesh in mm, scale to mm)] of the parts. Metal that only had to stay as it was is put
     back onto these exact surfaces afterwards (see app/originals.py).
+
+    blend_ends: where a part ends as a small step on a level neighbour, let it run in smoothly (see app/part_ends.py).
 
     cut_seats: take the shape of every stone out of the metal (see app/seats.py), after the smoothing.
 
@@ -665,6 +668,19 @@ def unify_and_smooth(
     log.info("[surface_polish] 2/5 overshoot cleanup in %.2fs | bores=%d cut=%d retainers=%d (prongs domed %d) seats_cut=%d unprotected_prongs=%d",
              time.time() - t1, len(bores), bores_cut, ret_trimmed, ret_domed, seat_stats["seats_cut"], unprotected_prongs)
 
+    t1 = time.time()
+    ends, body = None, raw                             # `raw` stays as it is: it tells later which surfaces are original
+    if blend_ends:
+        try:
+            ends = part_ends.find(raw, [m for m in metal_meshes if m is not None and len(m.faces)])
+            if ends is not None:
+                body = part_ends.blend(raw, ends)
+        except Exception as e:                         # the steps are then only rounded, as before
+            log.exception("[surface_polish] part ends were not blended: %s", e)
+            ends, body = None, raw
+        log.info("[surface_polish] part ends checked in %.2fs | %s", time.time() - t1, 
+                 "blended (place, step in mm): %s" % [(x["at"], x["step_mm"]) for x in ends["ends"]] if ends else "no small steps found")
+
     # Stage 3: High-res exact narrow-band SDF + Gaussian curvature smoothing
     t2 = time.time()
     field = None                                       # the smoothed field, when it is one grid over the whole ring
@@ -672,7 +688,7 @@ def unify_and_smooth(
     lo, hi = raw.bounds[0] - pad, raw.bounds[1] + pad
     if tile_mm:
         vx = float(voxel)
-        iso_poly, tstat = _tiled_isosurface(raw, lo, hi, vx, sigma_mm, 0.022, bores, gem_meshes, tile_mm=float(tile_mm),
+        iso_poly, tstat = _tiled_isosurface(body, lo, hi, vx, sigma_mm, 0.022, bores, gem_meshes, tile_mm=float(tile_mm),
                                              seat_cuts=seat_cuts)
         exact_vox, bores_clamped, gems_clamped = 0, tstat["bores_clamped"], tstat["gems_clamped"]
         if seat_cuts:
@@ -683,7 +699,7 @@ def unify_and_smooth(
     else:
         vx = _choose_voxel(lo, hi, voxel)
         dims = np.ceil((hi - lo) / vx).astype(int) + 1
-        occ = _rasterize_occ(raw, lo, dims, vx)
+        occ = _rasterize_occ(body, lo, dims, vx)
         if drop_thin_strands:
             occ = _strip_thin_bridges(occ, vx)
         # _vtk_edt computes distance from 1-voxels to nearest 0-voxel:
@@ -693,7 +709,7 @@ def unify_and_smooth(
         sdf_raw = d_out - d_in
         del d_out, d_in
         band_mm = max(0.18, 2.5 * sigma_mm)
-        exact_vox = _refine_narrow_band_exact_sdf(sdf_raw, occ, raw, lo, vx, band_mm)
+        exact_vox = _refine_narrow_band_exact_sdf(sdf_raw, occ, body, lo, vx, band_mm)
         del occ
         sdf = _groove_preserving_smooth(sdf_raw, vx, sigma_mm, groove_sigma_mm=0.022)
         bores_clamped = _clamp_bores(sdf, bores, lo, dims, vx) if bores else 0
@@ -769,7 +785,9 @@ def unify_and_smooth(
         try:
             exact = originals.Originals(original_surfaces)
             if exact.ok:
-                out_m, normals, _, restored = originals.restore(out_m, raw, exact, gem_meshes, normals)
+                out_m, normals, _, restored = originals.restore(
+                    out_m, raw, exact, gem_meshes, normals,
+                    reshaped=(lambda P, N: part_ends.on_surface(ends, P, N)) if ends is not None else None)
         except Exception as e:                         # the smoothed metal is good without it
             log.exception("[surface_polish] original surfaces were not put back: %s", e)
             restored = {"original_share": 0.0, "original_error": str(e)}
@@ -794,6 +812,7 @@ def unify_and_smooth(
         "bores_cleaned": bores_cut,
         "retainers_trimmed": ret_trimmed,
         "castle_prongs_domed": ret_domed,
+        "part_ends_blended": len(ends["ends"]) if ends else 0,
         **seat_stats,
         "unprotected_prongs": unprotected_prongs,
         "gems_protected": gems_clamped,

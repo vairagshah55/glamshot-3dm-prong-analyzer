@@ -58,10 +58,10 @@ def _run_jobs(jobs):
 
 def _heights(mesh, frames, idxs):
     """Tip height above the girdle and above the table, along the stone's own normal."""
-    og, n = ge.choose_plane(frames, idxs, 0.0, "above_girdle")
-    ot, _ = ge.choose_plane(frames, idxs, 0.0, "above_table")
-    top = float((np.asarray(mesh.vertices) @ n).max())
-    return {"hg": round(top - float(og @ n), 3), "ht": round(top - float(ot @ n), 3), "idxs": idxs}
+    og, n = ge.choose_plane(frames, idxs, 0.0, "above_girdle", prong=mesh)
+    ot, n2 = ge.choose_plane(frames, idxs, 0.0, "above_table", prong=mesh)
+    top = lambda o, d: round(float(((np.asarray(mesh.vertices) - o) @ d).max()), 3)
+    return {"hg": top(og, n), "ht": top(ot, n2), "idxs": idxs}
 
 
 class _GemFit:
@@ -94,6 +94,16 @@ def _keep_out(frame_parts, idxs, cache):
             cache[i] = np.asarray(pts)
         out.append(cache[i])
     return np.vstack(out) if out else None
+
+
+def _domed_later(parts, frames) -> set:
+    """Stones whose small prongs get their height and dome from app/castle.py in the smoothing step. Rounding those prongs
+    here as well would first melt them into thin, pointed ones and leave the dome too little to stand on."""
+    from . import nurbs_polish
+    body = [p.mesh for p in parts if p.kind == "STATIC" and p.mesh is not None and len(p.mesh.faces)]
+    if not body or not frames:
+        return set()
+    return {z["gem_idx"] for z in nurbs_polish._retainer_zones(trimesh.util.concatenate(body), frames) if z["small"]}
 
 
 def _fit(mesh, gems):
@@ -207,7 +217,8 @@ def process(input_path: str, output_path: str, prong_height_mm: float,
             idxs = ge.associate(p.mesh, frames)
             if not idxs:
                 raise trimmer.TrimError("no matching gem")
-            origin, normal = ge.choose_plane(frames, idxs, prong_height_mm, mode)
+            # a flush cut follows the crown of one stone, so it starts from that stone's own plane
+            origin, normal = ge.choose_plane(frames, idxs, prong_height_mm, mode, prong=None if finish == "flush" else p.mesh)
             if finish == "flush":
                 origin, normal = _flush_plane(p.mesh, frames, origin, normal)
             entry["_idx"], entry["_h"] = p.index, _heights(p.mesh, frames, idxs)
@@ -268,8 +279,11 @@ def process(input_path: str, output_path: str, prong_height_mm: float,
                      "cutting_into_stone_more": sum(f["cuts_into_stone_more"] for f in fits)}
     report["extended"] = report["beads_rounded"] = 0
     ext_planes, bead_specs, mesh_extended = {}, {}, set()      # what the NURBS file repeats on the exact surfaces
+    # Smoothed metal gives the small prongs cut from the band their final height and dome later (app/castle.py).
+    shaped_later = (blend if smooth_metal is None else bool(smooth_metal)) and (blend if trim_retainers is None else bool(trim_retainers))
     if round_beads:                              # micro setting: block-shaped beads become domed beads
         t_stage = time.time()
+        domed_later = _domed_later(parts, frames) if shaped_later else set()
         log.info("[pipeline] 3/7 rounding micro-setting beads")
         for p in parts:
             if p.kind != "STATIC" or p.mesh is None or not len(p.mesh.faces):
@@ -278,19 +292,20 @@ def process(input_path: str, output_path: str, prong_height_mm: float,
                 lo, hi = p.mesh.bounds
                 near = [i for i, g in enumerate(frames)
                         if np.linalg.norm(np.maximum(np.maximum(lo - g.center, g.center - hi), 0.0)) <= 1.7 * g.radius]
-                gp = _keep_out(frame_parts, near, gem_pts) if near else None
-                new, n = ext.round_beads(p.mesh, frames, near, edge=max(QUALITY[quality][0], 0.05), gem_pts=gp) if near else (None, 0)
+                todo = [i for i in near if i not in domed_later]
+                gp = _keep_out(frame_parts, todo, gem_pts) if todo else None
+                new, n = ext.round_beads(p.mesh, frames, todo, edge=max(QUALITY[quality][0], 0.05), gem_pts=gp) if todo else (None, 0)
             except Exception as e:
                 log.warning("bead rounding failed on object %s: %s", p.index, e)
                 continue
+            if nurbs_path and near and ext.bead_stones(np.asarray(p.mesh.vertices, float), frames, near)[0]:
+                try:
+                    from . import nurbs
+                    bead_specs[p.index] = nurbs.find_beads(p.mesh, frames, near)
+                except Exception as e:
+                    log.warning("bead search failed on object %s: %s", p.index, e)
             if new is not None:
                 replacements[p.index] = new
-                if nurbs_path:
-                    try:
-                        from . import nurbs
-                        bead_specs[p.index] = nurbs.find_beads(p.mesh, frames, near)
-                    except Exception as e:
-                        log.warning("bead search failed on object %s: %s", p.index, e)
                 report["beads_rounded"] += n
                 report["details"].append({"object": p.name or str(p.obj_id), "layer": p.layer, "index": p.index,
                                           "kind": p.kind, "status": "rounded", "stones": n})
@@ -303,7 +318,6 @@ def process(input_path: str, output_path: str, prong_height_mm: float,
         # Cap STATIC castle/retainer walls around small stones so extending short prongs never stretches boxy diamond
         # walls upward into chunky blocks (while genuinely short beads < 0.14 mm still get lifted). When the metal is
         # smoothed, those walls get their final height and dome later (app/castle.py), so only a low cap is used here.
-        shaped_later = (blend if smooth_metal is None else bool(smooth_metal)) and (blend if trim_retainers is None else bool(trim_retainers))
         static_hs = np.array([
             min(ext.target_height(g, float(base_hs[i]), mode),
                 max(0.14, 0.52 * (g.table_h - g.girdle_h)) if shaped_later else castle.castle_height(g.table_h - g.girdle_h))

@@ -107,9 +107,24 @@ def associate(prong: trimesh.Trimesh, gems: list[GemFrame], max_gap_mm: float = 
     return out
 
 
-def choose_plane(gems: list[GemFrame], idxs: list[int], prong_height_mm, mode: str):
+SHARED_MM = 0.10               # stones whose planes meet a prong this close together hold it equally
+
+
+def _on_axis(prong: trimesh.Trimesh, origin, normal) -> np.ndarray:
+    """Middle of the prong where the plane crosses it (or of its top, when it ends below the plane)."""
+    seg = trimesh.intersections.mesh_plane(prong, normal, origin)
+    ln = np.linalg.norm(seg[:, 1] - seg[:, 0], axis=1) if len(seg) else np.zeros(0)
+    if ln.sum() > 1e-6:
+        return (seg.mean(1) * ln[:, None]).sum(0) / ln.sum()      # weighted by length: how finely it is meshed does not matter
+    h = np.asarray(prong.vertices) @ normal
+    return np.asarray(prong.vertices)[h > h.max() - 0.05].mean(0)
+
+
+def choose_plane(gems: list[GemFrame], idxs: list[int], prong_height_mm, mode: str, prong: trimesh.Trimesh | None = None):
     """Trim plane (origin, normal). With several gems use the highest plane so a shared prong is never under-cut.
-    prong_height_mm: one height for every stone, or a sequence with one height per gem."""
+    prong_height_mm: one height for every stone, or a sequence with one height per gem.
+    prong: when given, a prong standing between equal stones is cut square to the middle of their directions. The plane of
+    just one of them is tilted against such a prong (about 9 degrees on a ring) and its round tip would lean to one side."""
     hs = np.broadcast_to(np.asarray(prong_height_mm, float), (len(gems),)) if gems else []
     cands = [(gems[i].plane_origin(float(hs[i]), mode), gems[i].normal) for i in idxs]
     if len(cands) == 1:
@@ -117,4 +132,15 @@ def choose_plane(gems: list[GemFrame], idxs: list[int], prong_height_mm, mode: s
     mean_n = np.mean([n for _, n in cands], axis=0)
     nrm = np.linalg.norm(mean_n)
     mean_n = mean_n / nrm if nrm > 1e-9 else cands[0][1]
-    return max(cands, key=lambda c: float(c[0] @ mean_n))
+    best = max(cands, key=lambda c: float(c[0] @ mean_n))
+    if prong is None:
+        return best
+    p = _on_axis(prong, *best)
+    # height at which every stone's own plane meets the prong's axis, along the common direction
+    up = [float((o - p) @ n) / max(float(mean_n @ n), 0.2) for o, n in cands]
+    share = [n for t, (_, n) in zip(up, cands) if t > max(up) - SHARED_MM]
+    if len(share) == 1:
+        return cands[int(np.argmax(up))]
+    m = np.mean(share, axis=0)
+    m = m / np.linalg.norm(m)
+    return p + m * max(float((o - p) @ n) / max(float(m @ n), 0.2) for o, n in cands), m

@@ -60,9 +60,20 @@ class Surface:
             for j in range(nv):
                 c = ns.Points[i, j]                            # rhino3dm gives weight-premultiplied coordinates
                 cv[i, j] = c.X * scale, c.Y * scale, c.Z * scale, getattr(c, "W", 1.0) or 1.0
-        self.cv = cv
         ends = lambda k: np.array([k[0], *k, k[len(k) - 1]], float)
-        self.t = ends(list(ns.KnotsU)), ends(list(ns.KnotsV))
+        self._set(cv, ends(list(ns.KnotsU)), ends(list(ns.KnotsV)))
+
+    @classmethod
+    def of(cls, cv, ku, kv, p, q):
+        """From weighted control points [nu, nv, 4], full knot vectors and degrees."""
+        s = cls.__new__(cls)
+        s.p, s.q = p, q
+        s._set(cv, np.asarray(ku, float), np.asarray(kv, float))
+        return s
+
+    def _set(self, cv, tu, tv):
+        nu, nv = cv.shape[:2]
+        self.cv, self.t = cv, (tu, tv)
         self.lo = np.array([self.t[0][self.p], self.t[1][self.q]])
         self.hi = np.array([self.t[0][nu], self.t[1][nv]])
         P = cv[..., :3] / cv[..., 3:]
@@ -267,11 +278,13 @@ def _spread(F, X, V, h, fixed):
     return np.clip(out, h[fixed].min(), h[fixed].max())
 
 
-def restore(out: trimesh.Trimesh, raw: trimesh.Trimesh, originals: Originals, gem_meshes=None, normals=None):
+def restore(out: trimesh.Trimesh, raw: trimesh.Trimesh, originals: Originals, gem_meshes=None, normals=None, reshaped=None):
     """Put the points of the smoothed metal `out` that lie on an original surface back onto it.
     raw: the same metal before smoothing (cuts and new prong tips included), which tells what is original and where edges are.
     Softened edges and new shapes keep their form and only move along with their surroundings (a few thousandths of a mm).
     normals: true directions of the points of `out`, when known.
+    reshaped: (points, normals) -> (points, normals), where an original surface was given a new shape on purpose before the
+    smoothing (app/part_ends.py): those points go onto the new shape instead.
     Returns (mesh, unit normals of its points, which points are original again, info)."""
     V, F = np.asarray(out.vertices, float), np.asarray(out.faces)
     N = np.asarray(out.vertex_normals if normals is None else normals, float)
@@ -297,6 +310,9 @@ def restore(out: trimesh.Trimesh, raw: trimesh.Trimesh, originals: Originals, ge
     cloud = _surface_points(raw)
     mine = which[cloud[1][cKDTree(cloud[0]).query(V, workers=-1)[1]]]
     P, exact, far = originals.foot(mine, V)
+    if reshaped is not None:
+        P, exact = reshaped(P, exact)
+        far = np.where(mine >= 0, np.linalg.norm(P - V, axis=1), np.inf)
     exact = exact * np.sign((exact * N).sum(1))[:, None]
     h = ((P - V) * N).sum(1)
     # share of the way every point goes: 0 = softened shape, 1 = all the way home
