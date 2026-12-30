@@ -9,6 +9,7 @@ import time
 import numpy as np
 import rhino3dm
 import trimesh
+from . import shading
 from .logging_setup import get_logger
 
 log = get_logger()
@@ -38,6 +39,8 @@ def mm_per_unit(model: rhino3dm.File3dm) -> float:
 _CACHE: dict = {}            # file sha1 -> {object id str: (mesh|None, native)}; avoids re-tessellating
 _CACHE_MAX = 1
 TESS_DEFLECTION_MM = 0.01    # chord error for tessellated NURBS
+FINE_DEFLECTION_MM = 0.002   # the same for metal about to be smoothed (see fine_meshes),
+FINE_ANGLE = 0.08            # and the most one facet may turn against the next, in radians
 
 
 @dataclass
@@ -52,7 +55,7 @@ class Part:
     color: int | None = None        # display colour from the file (0xRRGGBB)
 
 
-def _rh_mesh_to_trimesh(m, scale) -> trimesh.Trimesh | None:
+def _rh_mesh_to_trimesh(m, scale, surface: bool = False) -> trimesh.Trimesh | None:
     nv, nf = len(m.Vertices), m.Faces.Count
     if nv == 0 or nf == 0:
         return None
@@ -64,7 +67,11 @@ def _rh_mesh_to_trimesh(m, scale) -> trimesh.Trimesh | None:
         tris.append((a, b, c))
         if d != c:
             tris.append((a, c, d))
-    return trimesh.Trimesh(v, np.array(tris), process=False)
+    out = trimesh.Trimesh(v, np.array(tris), process=False)
+    if surface and len(m.Normals) == nv:                    # Rhino's own directions of the surface at every point
+        n = np.array([[q.X, q.Y, q.Z] for q in (m.Normals[i] for i in range(nv))], float)
+        shading.attach(out, shading.corners(v, out.faces, n))
+    return out
 
 
 def _extract_cached_brep_mesh(geom, scale) -> tuple[trimesh.Trimesh | None, int, int]:
@@ -78,13 +85,17 @@ def _extract_cached_brep_mesh(geom, scale) -> tuple[trimesh.Trimesh | None, int,
             except Exception:
                 fm = None
             if fm is not None and len(fm.Vertices):
-                t = _rh_mesh_to_trimesh(fm, scale)
+                t = _rh_mesh_to_trimesh(fm, scale, surface=True)
                 if t is not None:
                     parts.append(t)
                 break
     if n_faces > 0 and len(parts) == n_faces:
+        dirs = [t.metadata.get(shading.KEY) for t in parts]
         m = trimesh.util.concatenate(parts)
+        m.metadata.pop(shading.KEY, None)
         m.merge_vertices(merge_tex=True, merge_norm=True)
+        if all(d is not None for d in dirs) and sum(map(len, dirs)) == len(m.faces):
+            m.metadata[shading.KEY] = np.concatenate(dirs)
         return m, len(parts), n_faces
     return None, len(parts), n_faces
 
@@ -200,9 +211,12 @@ def _instance_mesh(model, ref, scale, cache, depth=0):
             ms.append(m)
     if not ms:
         return None
+    dirs = [shading.of(m) for m in ms]
     m = trimesh.util.concatenate(ms)
-    m.apply_transform(_xform_matrix(ref.Xform, scale))
-    return m
+    m.metadata.pop(shading.KEY, None)
+    if all(d is not None and d.ndim == 3 for d in dirs):
+        m.metadata[shading.KEY] = np.concatenate(dirs)
+    return shading.moved(m, _xform_matrix(ref.Xform, scale))
 
 
 def _f32(mesh):
@@ -210,7 +224,10 @@ def _f32(mesh):
     it was just tessellated or read back from the cache (results used to differ between the two)."""
     if mesh is None:
         return None
-    return trimesh.Trimesh(np.asarray(mesh.vertices, np.float32).astype(np.float64), np.asarray(mesh.faces), process=False)
+    out = trimesh.Trimesh(np.asarray(mesh.vertices, np.float32).astype(np.float64), np.asarray(mesh.faces), process=False)
+    if shading.of(mesh) is not None:
+        out.metadata[shading.KEY] = shading.of(mesh)
+    return out
 
 
 def _worker(args):
@@ -225,7 +242,7 @@ def _worker(args):
             m, native = geometry_to_mesh(ob.Geometry, scale)
         except Exception:
             m, native = None, False
-        out.append((str(ob.Attributes.Id), None if m is None else (m.vertices, m.faces), native))
+        out.append((str(ob.Attributes.Id), None if m is None else (m.vertices, m.faces, m.metadata.get(shading.KEY)), native))
     return out
 
 
@@ -249,12 +266,76 @@ def _prewarm(path, model, cache, min_items=24):
         with ProcessPoolExecutor(max_workers=n) as ex:
             for res in ex.map(_worker, [(path, c) for c in chunks if c]):
                 for key, vf, native in res:
-                    cache[key] = (None if vf is None else _f32(trimesh.Trimesh(vf[0], vf[1], process=False)), native)
+                    cache[key] = (None if vf is None else _f32(trimesh.Trimesh(vf[0], vf[1], process=False, metadata={shading.KEY: vf[2]})), native)
     except Exception:
         pass                                  # serial path below fills whatever is missing
 
 
-CACHE_VERSION = 1            # bump when tessellation/classification-relevant meshing changes
+def _fine_worker(args):
+    """Process-pool worker: mesh the exact surfaces of some objects finely (mm)."""
+    path, idxs, scale = args
+    from . import tessellate
+    model = rhino3dm.File3dm.Read(path)
+    out = []
+    for i in idxs:
+        g = model.Objects[i].Geometry
+        try:
+            if isinstance(g, rhino3dm.Extrusion):
+                g = g.ToBrep(True)
+            for f in (1.0, 1.5, 2.0):                          # a slightly coarser mesh sometimes closes where a fine one does not
+                m = tessellate.tessellate(g, f * FINE_DEFLECTION_MM / scale, min(f, 1.5) * FINE_ANGLE)
+                if m is not None and m.is_watertight:
+                    break
+            out.append((i, None if m is None else (np.asarray(m.vertices) * scale, np.asarray(m.faces))))
+        except Exception as e:
+            log.warning("[parser] object %d could not be meshed finely: %s", i, e)
+            out.append((i, None))
+    return out
+
+
+def fine_meshes(path: str, model, parts: list, scale: float) -> dict:
+    """{part index: fine mesh in mm} for the metal parts with exact surfaces. The ordinary mesh has flat facets up to
+    0.3 mm wide, which stay visible as waves when the metal is smoothed. A part whose fine mesh is not at least as sound
+    as its ordinary one is left out."""
+    todo = [p for p in parts if p.kind in ("PRONG", "STATIC") and p.mesh is not None and len(p.mesh.faces)
+            and isinstance(model.Objects[p.index].Geometry, (rhino3dm.Brep, rhino3dm.Extrusion))]
+    if not todo:
+        return {}
+    from .resources import worker_count
+    ids = [p.index for p in sorted(todo, key=lambda p: -len(p.mesh.faces))]
+    n = worker_count() if len(ids) >= 8 else 0
+    got: list = []
+    if n >= 2:
+        try:
+            from concurrent.futures import ProcessPoolExecutor
+            with ProcessPoolExecutor(max_workers=n) as ex:
+                for res in ex.map(_fine_worker, [(path, ids[k::n * 3], scale) for k in range(n * 3) if ids[k::n * 3]]):
+                    got += res
+        except Exception as e:
+            log.warning("[parser] fine meshing in worker processes failed (%s); doing it here", e)
+            got = []
+    if not got:
+        got = _fine_worker((path, ids, scale))
+    out = {}
+    from . import extend as ext
+    old = {p.index: p.mesh for p in todo}
+    for i, vf in got:
+        if vf is None:
+            continue
+        m, o = trimesh.Trimesh(vf[0], vf[1], process=False), old[i]
+        try:
+            if np.abs(m.bounds - o.bounds).max() > 0.05 or abs(m.volume - o.volume) > 0.02 * abs(o.volume) + 1e-3:
+                raise ValueError("size differs")
+            if not m.is_watertight:
+                ext._solid(m)
+        except Exception as e:
+            log.info("[parser] object %d keeps its ordinary mesh (%s)", i, e)
+            continue
+        out[i] = m
+    return out
+
+
+CACHE_VERSION = 2            # bump when tessellation/classification-relevant meshing changes
 CACHE_DIR = os.environ.get("PRONG_CACHE_DIR", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".cache"))
 
 
@@ -273,7 +354,10 @@ def _disk_load(sha: str, cache: dict) -> None:
                 if k in empty:
                     cache[k] = (None, False)
                 else:
-                    cache[k] = (trimesh.Trimesh(z["v_" + k], z["f_" + k], process=False), bool(nat))
+                    m = trimesh.Trimesh(z["v_" + k], z["f_" + k], process=False)
+                    if "n_" + k in z.files:
+                        m.metadata[shading.KEY] = z["n_" + k]
+                    cache[k] = (m, bool(nat))
     except Exception:
         cache.clear()                          # corrupt/old cache: just rebuild
 
@@ -290,6 +374,8 @@ def _disk_save(sha: str, cache: dict) -> None:
             else:
                 arrays["v_" + k] = np.asarray(m.vertices, np.float32)
                 arrays["f_" + k] = np.asarray(m.faces, np.uint32)
+                if m.metadata.get(shading.KEY) is not None:
+                    arrays["n_" + k] = m.metadata[shading.KEY]
         tmp = f"{_disk_path(sha)}.{os.getpid()}.{threading.get_ident()}.tmp.npz"
         np.savez(tmp, keys=np.array(keys), native=np.array(native), empty=np.array(empty, dtype=str), **arrays)
         os.replace(tmp, _disk_path(sha))

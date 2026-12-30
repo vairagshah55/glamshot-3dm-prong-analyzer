@@ -1,9 +1,10 @@
 # `glamshot-3dm-prong-analyzer` — Complete Engineering Handoff (`HANDOFF_V2.md`)
 
-> **Updated:** 2026-12-29 (`IST`, `+05:30`)
-> **Branch:** `version1.0` (large-face NURBS: `fbdfd12`; small-prong domes and stone seats: the commit after it)
-> **Python / Tests:** All 104 tests pass (run in groups; the async Mesh-to-NURBS API test needs about 2 min on its own). Earlier: Python `3.13.7` in `.venv/`, **`77 passed, 443 warnings` (`191.56s`)** at `3acc41f`; after the `Meshtonurb3` fixes (`3bdd03b`), `tests/test_audit_fixes.py` + `tests/test_mesh_to_nurbs.py` passed (**`16 passed, 221 warnings`, `137.94s`**) and `node --check` passed on the `app/static/index.html` module script (`exit=0`) *(note: `numpy 2.6.0rc1` causes VTK `result.shape = shape` deprecation warnings)*.
+> **Updated:** 2026-12-30 (`IST`, `+05:30`)
+> **Branch:** `version1.0` (large-face NURBS: `fbdfd12`; small-prong domes and stone seats: `fc6dffd`; original surfaces kept: the commit after it)
+> **Python / Tests:** All 114 tests pass (run in groups; the async Mesh-to-NURBS API test needs about 2 min on its own). Earlier: Python `3.13.7` in `.venv/`, **`77 passed, 443 warnings` (`191.56s`)** at `3acc41f`; after the `Meshtonurb3` fixes (`3bdd03b`), `tests/test_audit_fixes.py` + `tests/test_mesh_to_nurbs.py` passed (**`16 passed, 221 warnings`, `137.94s`**) and `node --check` passed on the `app/static/index.html` module script (`exit=0`) *(note: `numpy 2.6.0rc1` causes VTK `result.shape = shape` deprecation warnings)*.
 > **Current User Priority (2026-12-28):** Visually the ring is acceptable overall (smaller items like prong rounding/heights can wait). **The #1 blocker is now real CAD-designer feedback from Rhino: far too many rectangular NURBS Brep face seam lines across the ring body** (see **Section 7** below for exact measured numbers, verification of an independent agent's brief, and **potential** — not yet finalized — fixes).
+> **Start with `HANDOFF_V3.md`** (overview of both branches, open problems). Known fault in the work of Section 0: prongs shared by two stones lean to one side, see V3 Section 2.3.
 > **Companion docs:**
 > - `AGENTS.md` — auto-loaded workspace context & original `Current/` vs `Expected/` defect list.
 > - `CONVERSATION_HANDOFF.md` — verbatim transcript from the previous laptop (up through `5a10188`).
@@ -11,7 +12,36 @@
 
 ---
 
-## 0. READ FIRST — Compared with `Ring V2`: small prongs and stone seats (2026-12-29)
+## 0. READ FIRST — Smooth faces stay as they were in the CAD file (2026-12-30)
+
+**User's complaint:** most of the surface needs no change, yet our pipeline breaks it up, rebuilds it and leaves it rough. Correct. Measured on faces that only had to stay as they were (NURBS result against the exact CAD surface):
+
+| | Before | Now |
+|---|---|---|
+| Direction off, median / 90% | 0.75 / 2.57 deg | 0.14 / 1.40 deg |
+| Distance off, median / 90% | 9.2 / 14.7 um (always inside) | 0.0 / 0.4 um |
+| NURBS faces / edges / edge length | 221 / 830 / 992 mm | 192 / 746 / 945 mm |
+| Metal volume | 231.7 mm3 | 234.4 mm3 (about 1% was being lost) |
+
+What still differs from the CAD is the strip up to 0.24 mm beside an edge: that is the softening itself. On this ring about two thirds of the metal lies in such a strip, about 31% is back exactly on its original surface and 59% at least partly. (The two "before" and "now" columns are fits of the saved mesh; the full run through the server is below.)
+
+**Where the roughness came from:** coarse facets of the input (0.01 mm), shrinking by the Gaussian filter, and mostly the thinning-out of the voxel mesh. **What was done:**
+1. `parser.fine_meshes`: metal about to be smoothed is meshed again from its surfaces at 0.002 mm / 0.08 rad, in worker processes. A part whose fine mesh is not closed or not the same size keeps its ordinary one.
+2. `surface_polish._settle`: after thinning out, the points are pulled back onto the smoothed field; directions come from the field.
+3. `app/originals.py` (new): every point that belongs to an original surface goes back onto exactly that surface (closest point on the NURBS), with its direction. Within 0.10 mm of an edge the softened shape stays, from 0.24 mm on it is all original, in between it fades; near stones likewise (0.02 to 0.12 mm). Softened zones move along smoothly. New cuts, domes and seats are never "restored". If this step fails the smoothed metal is used as before and the log says so.
+4. `app/shading.py` (new): the true direction of the surface is kept with the mesh. The page used to guess shading from triangles; this alone made the ORIGINAL pane look like stretched cloth although the file is perfect. All three panes and the exported mesh file now use the true directions. Add `?guess` to the page address to see the old way. Mesh cache version is 2.
+
+**Tried and dropped**
+- Merging nearly equal overlapping surfaces and tiny CAD steps into one smooth curve: 231 faces and 1,024 mm of edges instead of 192 and 945, further from the original, and no visible gain. The small notch at the bottom of the band is in the CAD file (parts ending on each other, 0.02 mm step) and stays.
+- A stricter NURBS fit (0.0015 instead of 0.004 mm): three times the control points, no better.
+- Threads for the closest-point search: no faster (many small batches).
+
+**Full run through the page (Rhino 5 file, 2026-12-30):** 182 faces / 699 edges / 958 mm of edges (197 / 741 / 983 before), one valid closed solid, 20.7 MB, no quality notes, no page errors; largest distance to the smooth mesh 0.018 mm. On untouched faces: direction off 0.24 deg median, distance 0.0 um median and 0.5 um for 90%. Distance to Ring V2 practically the same as before: 98.0% within 0.1 mm (98.3% before), 99.4% within 0.2 mm. Run time: smooth mesh about 3.5 min (was 2 to 3), NURBS about 3.5 min. The distance step is now shared by worker processes, which pays for part of the added work.
+- **Edits checked with OpenCascade on this file:** two cuts in half and nine drilled holes / ball cuts at random places: all valid, volumes add up to 0.02 mm3. OpenCascade's `VolumeProperties` without a tolerance is about 1% off on these faces and makes good cuts look wrong; measure with a fine mesh instead.
+
+**Limits:** NURBS faces are still new faces laid over the originals, not the original Rhino faces themselves. For a file that keeps those literally, one solid per part, see the branch `version2.0-multisolid`. Metal that comes as a mesh or SubD has no exact surface to go back to. **Not yet opened in real Rhino 5.** Tested on one real ring.
+
+### 0.a Compared with `Ring V2`: small prongs and stone seats (2026-12-29)
 
 `Ring V2.3dm` (designer's hand-finished meshes) was aligned to the raw file by its 25 stones and compared with our output everywhere, not only by eye.
 
@@ -123,7 +153,7 @@ Section 7 below is the investigation that led here; where it disagrees with this
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 
-# Run full automated test suite (104 tests; several minutes, faster split over 3-4 terminals)
+# Run full automated test suite (114 tests; several minutes, faster split over 3-4 terminals)
 .\.venv\Scripts\python.exe -m pytest -v
 
 # Run targeted audit + Mesh-to-NURBS tests (~2m18s, 16 tests)
@@ -190,12 +220,13 @@ python -m venv .venv
 | `app/main.py` | FastAPI server, thread-safe `_JOBS` (`_JOBS_LOCK` + `_ACTIVE_REFS` eviction protection), `_M2N_STATE`, atomic `api_start_mesh_to_nurbs`, persisted `lay_flat_xform.json` & `metal_ids.json`, `inv(lay_flat_xform)` applied to **preview copies only** so Original / Mesh / NURBS tabs & diamonds align while downloads remain flat on `Z=0`. Default **`smooth_voxel_mm=0.036`** (`_check_voxel`: `0` or `0.015–0.08`, `_check_sigma`: `0.01–0.5`), default `target_quads=60000` (`[4000, 90000]`). |
 | `app/pipeline.py` | Orchestrator: loads `.3dm`, analyzes stone frames, trims/domes/extends/rounds beads, optional `drop_thin_strands`, calls `surface_polish.unify_and_smooth()` (passing `protect_meshes=[...PRONG]`). Routes `smooth_voxel_mm >= 0.032` (default `0.036`) to fast exact narrow-band **single-grid SDF** (`~80 s` vs `~466 s` tiled!), and `< 0.032` to canonical tiled SDF (`tile_mm=4.0`). Exports `_metal_ids` and `_lay_flat_xform`. |
 | `app/surface_polish.py` | `Mesh (Smooth)` engine (visually approved in `Latest_5` and `sm1`–`sm9`). Canonical global `OutputOrigin` + integer `OutputWholeExtent` + `float64` polydata/bore/gem coords (fixed tile-seam opening to `0` diffs), `_SERIAL_VTK_LOCK` (fixes concurrent serial-tile corruption), `_ensure_outward`, `_unfold_triangles` (`>110°` decimation-inverted cap cleanup), `unprotected_prongs` reporting, `_groove_preserving_smooth()` (`sigma_mm=0.078`, `groove_sigma_mm=0.022`, gradient gate `|∇G_0.052| < 0.74`), `WindowedSinc(30, 0.04)`, `max_faces=360000`, `_repair_watertight()`. |
+| `app/originals.py`, `app/shading.py` | Put untouched metal back onto its original CAD surfaces after smoothing; keep the true surface directions for the viewer and the mesh file (Section 0). |
 | `app/mesh_to_nurbs.py` | `Mesh → NURBS` engine: isolated `pyQuadriFlow` worker (`ctypes_QuadriFlow.dll`/`.so`, fixed `free_mem(md)`, `timeout=360s`, `np.isfinite` guard, `with np.load`, `p.close()`), `_needs_qf_proxy`, `_build_qf_proxy` (`0.040 mm` exact-SDF + **groove-preserving `gauss_mm=0.018`, `groove_sigma=0.008`**), `_score_quad_mesh` (**bidirectional** `M→N` + `N→M` dent check, `df_neg`, `df_bad`, `q_short`, finite, closed 2-manifold, gate `n_max <= 0.15`), 3-candidate ladder (`proxy40_s0 → proxy45_s0 → raw_s0`), `lay_flat_xform` un-rotation before `QuadriFlow`, Phase 1 constrained untangle/re-projection, Phase 2 tangential equalization, Phase 3 tangential-only inverse-limit shrinkwrap (no `0.05 * lap_n` shrinkage), Phase 4 outward-planarizing untangle, Jacobian-guarded `_smooth_extraordinary_twists`, `_count_inverted_patches`, exact mirror-symmetric `_cc_tangent_weights`, Boehm clamping `_uniform_clamp_matrix`, `16×16` `C²` multi-span packing, atomic `.part`+`os.replace` writes, mandatory `.3dm` readback verification, hard integrity gates (`valid`, `solid`, `positive_volume`, `flipped_quads == 0`, `0` missing shells). |
 | `app/static/index.html` | Three.js `0.160.0` side-by-side viewer (`Mesh (Smooth)`, `Mesh → NURBS`, `NURBS (OCCT)`), Shape Check (Matte / Curvature / Zebra / Distance-to-ref, Cross-section, Close-up, Measure, Parts list). Fixed camera sync (`copyCamera` / `syncViewOnce`), job-scoped timers / abort / generation guards, Rhino 8 option, `flipped_quads` / `M→N` / `quality_warnings` display, and **Identify Parts ghost-selection fix** (`picked = null` at lines `735`, `1215`, `1334`, and `1456`). |
 | `app/parser.py`, `app/exporter.py`, `app/rhino_version.py`, `app/logging_setup.py`, `app/resources.py` | Full-coverage cached Brep check, unit validation (`Decimeters` / `Yards` / `Mils`), atomic `.part` exports, Rhino `5/6/7/8` re-save & readback, closed-stdout-safe logging, RAM-based worker sizing via `psutil`. |
 | `app/geometry_engine.py`, `app/analysis.py`, `app/trimmer.py`, `app/extend.py`, `app/tessellate.py`, `app/preview.py`, `app/compare.py` | Stone-frame fitting, prong height/roundness recommendations, `manifold3d` trimming/doming/Taubin smoothing, extension/bead rounding/thin-strand filter, OCCT tessellation for Save Small files, preview payloads, reference alignment/heatmap (`compare.py` still wired to OCCT only). |
 | `app/nurbs.py`, `app/nurbs_polish.py`, `app/brep3dm.py` | Legacy opt-in `NURBS (OCCT)` pipeline + custom openNURBS binary Brep encoder (reused by `mesh_to_nurbs.py` to write real degree `(3, 3)` `ON_Brep` solids). |
-| `tests/` | **104 tests** (`test_audit_fixes.py` has 12 regression tests covering serial-tile thread safety, shell accounting, dual-diagonal flatness, quad allocation, parser units & partial Brep, sigma/Rhino 8, manifest/readback, `lay_flat` preview alignment, `_unfold_triangles`, `NaN` rejection & proxy detection, `smooth_voxel_mm=0.036` default, and `_score_quad_mesh`). |
+| `tests/` | **114 tests** (`test_originals.py`: original surfaces and true shading; `test_audit_fixes.py` has 12 regression tests covering serial-tile thread safety, shell accounting, dual-diagonal flatness, quad allocation, parser units & partial Brep, sigma/Rhino 8, manifest/readback, `lay_flat` preview alignment, `_unfold_triangles`, `NaN` rejection & proxy detection, `smooth_voxel_mm=0.036` default, and `_score_quad_mesh`). |
 
 ---
 

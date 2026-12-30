@@ -172,6 +172,13 @@ def process(input_path: str, output_path: str, prong_height_mm: float,
         except Exception as e:
             log.warning("could not resize stone %s: %s", p.index, e)
     parts = [p for p in parts if p.index not in gone]
+    do_smooth = blend if smooth_metal is None else bool(smooth_metal)
+    if do_smooth:
+        t_stage = time.time()
+        fine = parser.fine_meshes(input_path, model, parts, scale)
+        for p in parts:                                        # new Part objects per load: the cached meshes stay as they are
+            p.mesh = fine.get(p.index, p.mesh)
+        log.info("[pipeline] fine meshes of %d original part(s) in %.2fs", len(fine), time.time() - t_stage)
     gem_parts = [p for p in parts if p.kind == "GEM"]
     prong_parts = [p for p in parts if p.kind == "PRONG"]
     frames, frame_parts = [], []
@@ -344,7 +351,6 @@ def process(input_path: str, output_path: str, prong_height_mm: float,
 
     metal = [p for p in parts if p.kind in ("PRONG", "STATIC") and p.mesh is not None and len(p.mesh.faces)]
     joined = None
-    do_smooth = blend if smooth_metal is None else bool(smooth_metal)
     if do_smooth and metal:
         t_stage = time.time()
         log.info("[pipeline] 5/7 unifying & smoothing %d metal part(s) (SDF sigma=%.3fmm)", len(metal), smooth_sigma_mm)
@@ -360,6 +366,8 @@ def process(input_path: str, output_path: str, prong_height_mm: float,
                 protect_meshes=[replacements.get(p.index, p.mesh) for p in metal if p.kind == "PRONG"],
                 drop_thin_strands=bool(drop_thin_strands),
                 cut_seats=bool(cut_seats),
+                original_surfaces=[(model.Objects[p.index].Geometry, p.mesh, scale) for p in metal
+                                   if isinstance(model.Objects[p.index].Geometry, (rhino3dm.Brep, rhino3dm.Extrusion))],
                 # a height typed for a stone group also sets the small prongs cut from the band around those stones
                 retainer_heights=[ext.target_height(f, float(layer_heights[g.layer]), mode) if g.layer in layer_heights else None
                                   for f, g in zip(frames, frame_parts)] if layer_heights else None,

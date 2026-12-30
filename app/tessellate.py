@@ -25,6 +25,9 @@ from OCP.BRepMesh import BRepMesh_IncrementalMesh
 from OCP.BRepTools import BRepTools
 from OCP.TopoDS import TopoDS
 from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeVertex
+from OCP.BRepLib import BRepLib_ToolTriangulatedShape
+
+from . import shading
 
 log = logging.getLogger("prong.tessellate")
 
@@ -240,7 +243,7 @@ def _fill_lost(shape, deflection: float, angle: float) -> int:
 
 
 def _extract(shape) -> trimesh.Trimesh | None:
-    verts, tris, off = [], [], 0
+    verts, tris, dirs, off = [], [], [], 0
     exp = TopExp_Explorer(shape, TopAbs_FACE)
     while exp.More():
         face = TopoDS.Face(exp.Current())
@@ -257,15 +260,20 @@ def _extract(shape) -> trimesh.Trimesh | None:
                 a, b, c = tri.Triangle(i).Get()
                 t.append((a - 1 + off, c - 1 + off, b - 1 + off) if rev else (a - 1 + off, b - 1 + off, c - 1 + off))
             tris.append(np.array(t))
+            BRepLib_ToolTriangulatedShape.ComputeNormals_s(face, tri)          # of the surface itself, not of the triangles
+            nrm = np.array([[q.X(), q.Y(), q.Z()] for q in (tri.Normal(i).Transformed(trsf) for i in range(1, n + 1))])
+            dirs.append(shading.corners(verts[-1], tris[-1] - off, nrm))
             off += n
         exp.Next()
     if not verts:
         return None
-    m = trimesh.Trimesh(np.vstack(verts), np.vstack(tris), process=False)
+    tris = np.vstack(tris)
+    m = trimesh.Trimesh(np.vstack(verts), tris, process=False)
     m.merge_vertices(digits_vertex=5)          # weld seams/poles that differ by < 1e-5
-    m.update_faces(m.nondegenerate_faces())
+    good = m.nondegenerate_faces()
+    m.update_faces(good)
     m.remove_unreferenced_vertices()
-    return m
+    return shading.attach(m, np.concatenate(dirs)[good])
 
 
 def tessellate(brep: rhino3dm.Brep, deflection: float = 0.01, angle: float = 0.3) -> trimesh.Trimesh | None:

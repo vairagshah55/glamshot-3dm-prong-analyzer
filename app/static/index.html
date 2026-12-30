@@ -470,6 +470,8 @@ function buildGeometry(o){
   const faces = decode(o.f,Uint32Array);
   geo.setIndex(new THREE.BufferAttribute(faces,1));
   if (o.kind==="GEM") { const n = geo.toNonIndexed(); n.computeVertexNormals(); n.userData.f = faces; geo.dispose(); return n; }
+  // the server knows the direction of the real surface at every point: no guessing from triangles (that looks like stretched cloth)
+  if (o.n && !location.search.includes('guess')) { geo.setAttribute("normal", new THREE.BufferAttribute(decode(o.n,Int16Array),3,true)); return geo; }
   // metal: smooth shading across curved surfaces, but a clean hard line where two surfaces meet at an edge
   // (plain averaged normals smear the light across every sharp edge and make polished metal look dented)
   if (location.search.includes('nocrease')) { geo.computeVertexNormals(); return geo; }

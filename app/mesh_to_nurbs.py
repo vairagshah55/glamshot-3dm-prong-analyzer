@@ -18,7 +18,7 @@ import trimesh
 import vtk
 from vtk.util import numpy_support as vn
 
-from . import brep3dm, quad_layout as ql, surface_polish as sp
+from . import brep3dm, quad_layout as ql, shading, surface_polish as sp
 from .logging_setup import get_logger
 
 log = get_logger()
@@ -1028,7 +1028,7 @@ def _large_face_brep(comp: trimesh.Trimesh):
     brep, info = surface_fit.fit_brep(comp.vertices, comp.faces)
     if brep is None or not brep.IsValid or not brep.IsSolid:
         raise RuntimeError("large-face solid is not valid: " + (brep.IsValidWithLog[1][:200] if brep is not None else "not built"))
-    pv = trimesh.Trimesh(info["verts"], np.asarray(comp.faces), process=False)
+    pv = shading.attach(trimesh.Trimesh(info["verts"], np.asarray(comp.faces), process=False), info["normals"])
     vol, vol_in = sp._signed_volume(pv), sp._signed_volume(comp)
     if vol <= 0 or abs(vol - vol_in) > 0.02 * abs(vol_in):
         raise RuntimeError(f"large-face solid changed the volume from {vol_in:.3f} to {vol:.3f} mm3")
@@ -1273,8 +1273,7 @@ def convert_3dm(mesh_3dm_path: str, out_nurbs_3dm_path: str, total_quads: int = 
         if preview_cache_path:
             breps, st, prevs = mesh_to_nurbs_breps(tm, total_quads=total_quads, pack_faces=pack_faces, return_preview=True, extras=extras, layout=layout)
             if T_flat is not None:
-                for pm in prevs:
-                    pm.apply_transform(T_flat)
+                prevs = [shading.moved(pm, T_flat) for pm in prevs]
             pv_meshes.extend(prevs)
         else:
             breps, st = mesh_to_nurbs_breps(tm, total_quads=total_quads, pack_faces=pack_faces, extras=extras, layout=layout)
@@ -1334,8 +1333,10 @@ def convert_3dm(mesh_3dm_path: str, out_nurbs_3dm_path: str, total_quads: int = 
         os.replace(tmp_3dm, out_nurbs_3dm_path)
         if preview_cache_path and pv_meshes:
             comb = pv_meshes[0] if len(pv_meshes) == 1 else trimesh.util.concatenate(pv_meshes)
+            dirs = [shading.of(pm) for pm in pv_meshes]
             np.savez(tmp_pv, v=np.asarray(comb.vertices, np.float32), f=np.asarray(comb.faces, np.uint32),
-                     s=np.concatenate(seam_lines).astype(np.float32))
+                     s=np.concatenate(seam_lines).astype(np.float32),
+                     **({"n": np.concatenate(dirs)} if all(d is not None and d.ndim == 2 for d in dirs) else {}))
             os.replace(tmp_pv, preview_cache_path)
     finally:
         for tp in (tmp_3dm, tmp_pv):

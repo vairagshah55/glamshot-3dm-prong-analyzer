@@ -1114,11 +1114,11 @@ def fit_brep(V: np.ndarray, F: np.ndarray, limit: float = 3.0, tol: float = 0.00
     brep = _to_brep(curves, nodes, charts)
     ang = np.concatenate(angles)
     # the finished surface sampled back: at the mesh points, and (independently of the fit) inside every triangle
-    W, err, off, turned = V.copy(), [], [], 0
+    W, WN, err, off, turned = V.copy(), planner.N.copy(), [], [], 0
     fn = np.cross(V[F[:, 1]] - V[F[:, 0]], V[F[:, 2]] - V[F[:, 0]])
     for k, ch in enumerate(charts):
         ids = ch.ids[ch.inside]
-        W[ids] = ch.at(ch.uv[ch.inside])
+        W[ids], WN[ids] = ch.at(ch.uv[ch.inside]), ch.normals(ch.uv[ch.inside])
         err.append(np.linalg.norm(W[ids] - V[ids], axis=1))
         t = ch.inside[ch.T].all(1)
         mid = ch.uv[ch.T[t]].mean(1)
@@ -1129,6 +1129,6 @@ def fit_brep(V: np.ndarray, F: np.ndarray, limit: float = 3.0, tol: float = 0.00
     lines = np.vstack([np.stack([c["Q"][:-1], c["Q"][1:]], 1) for c in curves])
     info = {"faces": len(charts), "edges": len(curves), "seam_mm": float(np.linalg.norm(lines[:, 1] - lines[:, 0], axis=1).sum()),
             "control_points": int(sum(c.n[0] * c.n[1] for c in charts)), "gap_max_mm": max(c["gap"] for c in curves), "angles": ang, "seam_lines": lines,
-            "verts": W, "m2n": np.concatenate(err), "n2m": n2m, "turned": turned, "tangled": tangled,
+            "verts": W, "normals": WN, "m2n": np.concatenate(err), "n2m": n2m, "turned": turned, "tangled": tangled,
             "corner_min_deg": min(a for a, _ in _corners(curves).values())}
     return brep, info

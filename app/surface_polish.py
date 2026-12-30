@@ -14,10 +14,11 @@ import vtk
 from scipy import ndimage
 from vtk.util import numpy_support as vn
 
-from . import castle, extend as ext, nurbs_polish as npol, seats, trimmer
+from . import castle, extend as ext, nurbs_polish as npol, originals, seats, shading, trimmer
 from .logging_setup import get_logger
 
 log = get_logger()
+_SERIAL_VTK_LOCK = threading.Lock()   # VTK C++ filters are not safe to run concurrently across threads in one process
 
 
 def _trimesh_to_vtk(m: trimesh.Trimesh, double: bool = False) -> vtk.vtkPolyData:
@@ -191,6 +192,43 @@ def _clamp_gems(sdf: np.ndarray, sdf_before: np.ndarray, gem_meshes: list[trimes
     return kept
 
 
+_DIST: dict = {}          # per worker process only: the metal whose distance is asked for
+
+
+def _dist_init(v, f) -> None:
+    _DIST["of"] = trimesh.Trimesh(v, f, process=False)
+    _DIST["imp"] = None
+
+
+def _dist_chunk(pts: np.ndarray) -> np.ndarray:
+    if _DIST["imp"] is None:
+        _DIST["imp"] = vtk.vtkImplicitPolyDataDistance()
+        _DIST["imp"].SetInput(_trimesh_to_vtk(_DIST["of"]))
+    out = vtk.vtkDoubleArray()
+    out.SetNumberOfTuples(len(pts))
+    _DIST["imp"].FunctionValue(vn.numpy_to_vtk(np.ascontiguousarray(pts, dtype=np.float64), deep=False), out)
+    return np.abs(vn.vtk_to_numpy(out))
+
+
+def _exact_distance(mesh: trimesh.Trimesh, pts: np.ndarray) -> np.ndarray:
+    """Unsigned distance of every point to the surface; big jobs are shared by worker processes (the result is the same)."""
+    from .resources import worker_count
+    n = worker_count() if len(pts) > 300000 else 0
+    if n >= 2:
+        try:
+            from concurrent.futures import ProcessPoolExecutor
+            with ProcessPoolExecutor(n, initializer=_dist_init, initargs=(np.asarray(mesh.vertices), np.asarray(mesh.faces))) as ex:
+                return np.concatenate(list(ex.map(_dist_chunk, np.array_split(pts, n * 4))))
+        except Exception as e:
+            log.warning("[surface_polish] distance workers failed (%s); going on with one", e)
+    with _SERIAL_VTK_LOCK:
+        _dist_init(mesh.vertices, mesh.faces)
+        try:
+            return _dist_chunk(pts).copy()
+        finally:
+            _DIST.clear()
+
+
 def _refine_narrow_band_exact_sdf(sdf: np.ndarray, occ: np.ndarray, mesh: trimesh.Trimesh,
                                   lo: np.ndarray, voxel: float, band_mm: float) -> int:
     """Replace binary-voxel EDT distances inside |sdf| <= band_mm with exact C++ triangle-surface distances
@@ -204,17 +242,39 @@ def _refine_narrow_band_exact_sdf(sdf: np.ndarray, occ: np.ndarray, mesh: trimes
     pts[:, 0] = lo[0] + idx[:, 2] * voxel
     pts[:, 1] = lo[1] + idx[:, 1] * voxel
     pts[:, 2] = lo[2] + idx[:, 0] * voxel
-    pd = _trimesh_to_vtk(mesh)
-    imp = vtk.vtkImplicitPolyDataDistance()
-    imp.SetInput(pd)
-    in_arr = vn.numpy_to_vtk(np.ascontiguousarray(pts, dtype=np.float64), deep=False)
-    out_arr = vtk.vtkDoubleArray()
-    out_arr.SetNumberOfTuples(len(pts))
-    imp.FunctionValue(in_arr, out_arr)
-    d_exact = vn.vtk_to_numpy(out_arr)
-    sgn = np.where(occ[mask], -1.0, 1.0)
-    sdf[mask] = (sgn * np.abs(d_exact)).astype(np.float32)
+    sdf[mask] = (np.where(occ[mask], -1.0, 1.0) * _exact_distance(mesh, pts)).astype(np.float32)
     return int(len(idx))
+
+
+def _settle(m: trimesh.Trimesh, sdf: np.ndarray, lo: np.ndarray, voxel: float):
+    """Thinning the mesh out leaves its points a few thousandths of a millimetre beside the smooth field they came from,
+    which shows as streaks in the reflections. Pull them back onto it. Returns (mesh, unit normals taken from the field).
+    At sharp creases (the edge of a stone seat) the field itself is jagged: there the points and their normals stay."""
+    C = ndimage.spline_filter(sdf, order=3, output=np.float32)
+    V = np.asarray(m.vertices, float)
+
+    def at(P):
+        return ndimage.map_coordinates(C, ((P - lo) / voxel)[:, ::-1].T, order=3, prefilter=False, mode="nearest")
+
+    def slope(P):
+        e = 0.25 * voxel * np.eye(3)
+        return np.stack([at(P + e[k]) - at(P - e[k]) for k in range(3)], 1) / (0.5 * voxel)
+
+    def unit(g):
+        return g / np.maximum(np.linalg.norm(g, axis=1, keepdims=True), 1e-9)
+
+    around = sum(unit(slope(V + s * voxel * np.eye(3)[k])) for k in range(3) for s in (-1, 1)) / 6.0
+    calm = np.clip((np.linalg.norm(around, axis=1) - 0.88) / 0.07, 0.0, 1.0)[:, None]
+    P = V.copy()
+    for _ in range(3):
+        g = slope(P)
+        P += np.clip(-(at(P) / np.maximum((g * g).sum(1), 0.25))[:, None] * g, -0.01, 0.01)
+    calm = np.where(np.linalg.norm(P - V, axis=1, keepdims=True) < 0.02, calm, 0.0)
+    out = trimesh.Trimesh(V + calm * (P - V), np.asarray(m.faces), process=False)
+    own = np.asarray(out.vertex_normals)
+    n = unit(slope(out.vertices))
+    calm = np.where((n * own).sum(1, keepdims=True) > 0.7, calm, 0.0)
+    return out, unit(calm * n + (1.0 - calm) * own)
 
 
 def _groove_preserving_smooth(sdf_raw: np.ndarray, voxel: float, sigma_mm: float,
@@ -262,7 +322,6 @@ def _strip_thin_bridges(occ: np.ndarray, voxel: float, min_thickness_mm: float =
 
 
 _TILE: dict = {}          # per worker process ONLY: read-only inputs for ProcessPoolExecutor
-_SERIAL_VTK_LOCK = threading.Lock()   # VTK C++ filters are not safe to run concurrently across threads in one process
 
 
 def _make_tile_ctx(raw: trimesh.Trimesh, gem_meshes: list, bores: list, prm: dict) -> dict:
@@ -499,12 +558,16 @@ def unify_and_smooth(
     tile_mm: float | None = None,
     retainer_heights: list | None = None,
     cut_seats: bool = False,
+    original_surfaces: list | None = None,
 ) -> tuple[trimesh.Trimesh, dict]:
     """Merge all metal -> remove overshoots (bores & excess boxy retainers) -> SDF smooth joins/edges/walls
     -> clamp bores & gems -> extract watertight smooth mesh with volume-preserving WindowedSinc polish.
 
     retainer_heights: per stone, the wanted height (mm above the girdle) of the small prongs cut from the band around it,
     or None for castle.castle_height(). Those prongs get one dome each (see app/castle.py).
+
+    original_surfaces: [(Rhino geometry, mesh in mm, scale to mm)] of the parts. Metal that only had to stay as it was is put
+    back onto these exact surfaces afterwards (see app/originals.py).
 
     cut_seats: take the shape of every stone out of the metal (see app/seats.py), after the smoothing.
 
@@ -604,6 +667,7 @@ def unify_and_smooth(
 
     # Stage 3: High-res exact narrow-band SDF + Gaussian curvature smoothing
     t2 = time.time()
+    field = None                                       # the smoothed field, when it is one grid over the whole ring
     pad = max(0.36, sigma_mm * 4.5)
     lo, hi = raw.bounds[0] - pad, raw.bounds[1] + pad
     if tile_mm:
@@ -647,6 +711,7 @@ def unify_and_smooth(
         out_img.SetOrigin(float(lo[0]), float(lo[1]), float(lo[2]))
         out_img.SetDimensions(int(dims[0]), int(dims[1]), int(dims[2]))
         out_img.GetPointData().SetScalars(vn.numpy_to_vtk(sdf.ravel(order="C"), deep=True, array_type=vtk.VTK_FLOAT))
+        field = sdf
         del sdf
         fe = vtk.vtkFlyingEdges3D()
         fe.SetInputData(out_img)
@@ -692,15 +757,37 @@ def unify_and_smooth(
     if unfolded:
         _ensure_outward(out_m)
         log.info("[surface_polish] unfolded decimated cap triangles in %d round(s)", unfolded)
+    normals, restored = None, {"original_share": 0.0}
+    t4 = time.time()
+    if field is not None:
+        try:
+            out_m, normals = _settle(out_m, field, lo, vx)
+        except MemoryError:
+            log.warning("[surface_polish] not enough memory to refine the points; they stay as they are")
+        field = None
+    if original_surfaces:
+        try:
+            exact = originals.Originals(original_surfaces)
+            if exact.ok:
+                out_m, normals, _, restored = originals.restore(out_m, raw, exact, gem_meshes, normals)
+        except Exception as e:                         # the smoothed metal is good without it
+            log.exception("[surface_polish] original surfaces were not put back: %s", e)
+            restored = {"original_share": 0.0, "original_error": str(e)}
+    log.info("[surface_polish] points refined and original surfaces put back in %.2fs | %s", time.time() - t4, restored)
     open_e, nm_e = _edge_topology(out_m)
     out_vol = _signed_volume(out_m)
     # Re-append any unrepairable non-solid metal parts untouched so nothing is ever silently lost
     if loose:
+        if normals is not None:
+            normals = np.vstack([normals] + [np.asarray(m.vertex_normals) for m in loose])
         out_m = trimesh.util.concatenate([out_m] + [
             trimesh.Trimesh(np.asarray(m.vertices), np.asarray(m.faces), process=False) for m in loose
         ])
+    if normals is not None:
+        shading.attach(out_m, normals)                 # the true direction at every point, better than its triangles tell
     elapsed = time.time() - t0
     stats = {
+        **restored,
         "fused": len(solids),
         "loose": len(loose),
         "bores_detected": len(bores),
