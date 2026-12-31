@@ -254,3 +254,57 @@ def trim_job(job):
         return key, info, np.asarray(out.vertices), np.asarray(out.faces)
     except Exception as e:
         return key, {"status": "untouched", "reason": str(e)}, None, None
+
+
+CLAW_COVER = 0.9           # a leaned claw tip ends with its middle this many tip half-widths inside the stone's outline
+CLAW_MAX_LEAN = 1.6        # and is never moved by more than this many half-widths
+
+
+def lean_claw(mesh: trimesh.Trimesh, frame, gem: trimesh.Trimesh, gem_solid=None):
+    """Bend the cut tip of a long claw in over its stone. Such a claw holds the stone with the part that curls over the
+    crown; cut lower down it is left standing beside the girdle, holding nothing. The tip is pushed towards the stone's
+    axis, nothing at 0.6 tip heights under the girdle and growing with the square of the height above that, so the
+    stem keeps its place and the tip height does not change. Stone the claw did not already sit in is then taken out
+    of it, so the tip rests on the crown. Returns (mesh, lean in mm), or (None, 0.0) when there is nothing to do."""
+    n, c = np.asarray(frame.normal, float), np.asarray(frame.center, float)
+    v = np.asarray(mesh.vertices, float)
+    h = (v - c) @ n
+    H = float(h.max()) - frame.girdle_h
+    if H < 0.1:
+        return None, 0.0
+    seg = trimesh.intersections.mesh_plane(mesh, n, c + n * (frame.girdle_h + 0.5 * H))
+    if not len(seg):
+        return None, 0.0
+    ln = np.linalg.norm(seg[:, 1] - seg[:, 0], axis=1)
+    if ln.sum() < 1e-6:
+        return None, 0.0
+    mid = (seg.mean(1) * ln[:, None]).sum(0) / ln.sum() - c
+    u = mid - n * float(mid @ n)
+    r_c = float(np.linalg.norm(u))
+    if r_c < 1e-6:
+        return None, 0.0
+    u /= r_c
+    w = np.cross(n, u)
+    pts = seg.reshape(-1, 3) - c
+    a = 0.5 * float((pts @ u).max() - (pts @ u).min())
+    g = np.asarray(gem.vertices, float) - c
+    beside = np.abs(g @ w) <= max(a, 0.25 * frame.radius)
+    if a < 0.05 or not beside.any():
+        return None, 0.0
+    r_g = float((g[beside] @ u).max())                               # the stone's outline where this claw stands
+    lean = float(np.clip((r_c - r_g) + CLAW_COVER * a, 0.0, CLAW_MAX_LEAN * a))
+    if lean < 0.02:
+        return None, 0.0
+    t = np.clip((h - (frame.girdle_h - 0.6 * H)) / (1.6 * H), 0.0, 1.0)
+    bent = trimesh.Trimesh(v - np.outer(lean * t * t, u), np.asarray(mesh.faces), process=False)
+    if gem_solid is not None:
+        try:
+            cut = _to_manifold(bent) - (gem_solid - _to_manifold(mesh))
+            parts = cut.decompose()
+            if parts:
+                best = _from_manifold(max(parts, key=lambda m: m.volume()))
+                if best.is_watertight and best.volume > 0.5 * abs(bent.volume):
+                    bent = best
+        except Exception:
+            pass                                                     # the bent claw as it is still holds the stone
+    return (bent, lean) if bent.is_watertight else (None, 0.0)

@@ -53,6 +53,7 @@ class Part:
     kind: str = "STATIC"            # GEM | PRONG | STATIC
     is_mesh_native: bool = False
     color: int | None = None        # display colour from the file (0xRRGGBB)
+    claw: bool = False              # a PRONG found as a long curved claw (see _is_claw)
 
 
 def _rh_mesh_to_trimesh(m, scale, surface: bool = False) -> trimesh.Trimesh | None:
@@ -459,6 +460,46 @@ def _pca_extents(mesh) -> np.ndarray:
     return q.max(0) - q.min(0)
 
 
+CLAW_MAX_THICK_MM = 2.0      # a claw is a thin bar, however far it sweeps
+CLAW_MAX_LENGTH_MM = 15.0
+
+
+def _is_claw(mesh, ext, gems, frames: dict) -> bool:
+    """A long curved claw: it sweeps up from under a stone and ends as one small free tip over that stone's girdle.
+    Its bounding box is too fat for the straight-prong rule, so it is told apart by that tip: what stands above the
+    girdle is a single small piece beside the stone (a bezel, rail or gallery is wide there, or never gets that high).
+    frames: cache {gem position: GemFrame or None}."""
+    if ext[0] > CLAW_MAX_THICK_MM or ext[2] > CLAW_MAX_LENGTH_MM:
+        return False
+    from . import geometry_engine as ge
+    v = np.asarray(mesh.vertices, float)
+    lo, hi = mesh.bounds
+    for k, g in enumerate(gems):
+        gb = g.mesh.bounds
+        if not (np.all(lo <= gb[1] + 1.5) and np.all(hi >= gb[0] - 1.5)):
+            continue
+        if k not in frames:
+            try:
+                frames[k] = ge.analyze_gem(g.mesh)
+            except Exception:
+                frames[k] = None
+        f = frames[k]
+        if f is None:
+            continue
+        rel = v - f.center
+        h = rel @ f.normal
+        up = h > f.girdle_h + 0.15
+        if not up.any() or h.max() < f.girdle_h + 0.3 or h.min() > f.girdle_h - 0.5:
+            continue                                              # no tip over the girdle, or nothing below it
+        q = rel[up] - np.outer(h[up], f.normal)
+        rad = np.linalg.norm(q, axis=1)
+        if rad.min() > f.radius + 0.8 or rad.max() < 0.6 * f.radius:
+            continue                                              # not at the stone's edge
+        if np.linalg.norm(q.max(0) - q.min(0)) <= max(1.2, 0.6 * f.radius):
+            return True
+    return False
+
+
 def classify(parts: list[Part]) -> None:
     for p in parts:
         label = f"{p.layer} {p.name}"
@@ -474,11 +515,16 @@ def classify(parts: list[Part]) -> None:
         if not named_gems and p.kind == "STATIC" and p.mesh is not None and _looks_like_gem(p.mesh) and not _has(f"{p.layer} {p.name}", NOT_GEM_KW):
             p.kind = "GEM"
     gems = [p for p in parts if p.kind == "GEM"]
+    frames: dict = {}
     for p in parts:
         if p.kind != "STATIC" or p.mesh is None or not gems or _has(f"{p.layer} {p.name}", NOT_PRONG_KW):
             continue
         ext = np.sort(_pca_extents(p.mesh))
-        if ext[2] / max(ext[0], 1e-6) < 2.0 or ext[1] > 2.5:      # not elongated / too fat
+        if ext[2] / max(ext[0], 1e-6) < 2.0:                      # not elongated
+            continue
+        if ext[1] > 2.5:                                          # too fat for a straight prong: a curved claw?
+            if _is_claw(p.mesh, ext, gems, frames):
+                p.kind, p.claw = "PRONG", True
             continue
         for g in gems:
             gb = g.mesh.bounds

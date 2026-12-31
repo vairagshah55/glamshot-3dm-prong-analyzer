@@ -11,6 +11,10 @@ from scipy.spatial import ConvexHull
 from . import castle, geometry_engine as ge
 
 
+LARGE_STONE_R = 2.5        # mm: from this stone radius up, claws end on the crown, well below the table
+LARGE_CROWN_SHARE = 0.56   # their finished height as a share of the crown; hand-finished AJLRG-212: 0.70 mm on a 1.25 mm crown
+
+
 def _tip_shape(mesh: trimesh.Trimesh, n: np.ndarray):
     """(roundness 0..1, tip radius mm) of the prong's top end along `n`. roundness 0 = flat cut, 1 = domed."""
     top = float((mesh.vertices @ n).max())
@@ -99,7 +103,10 @@ def analyze(parts) -> dict:
             mc = float(np.median([x.table_h - x.girdle_h for x in fl]))
             has_pr = sum(1 for x in fl if _gem_has_standalone_prong(x)) >= max(1, len(fl) // 2)
             if len(by_layer) > 1 or (has_pr and float(np.median([x.radius for x in fl])) < 1.1):
-                rec_layer_heights[k] = round(mc * 1.02, 2) if has_pr else round(castle.castle_height(mc), 2)
+                if has_pr and float(np.median([x.radius for x in fl])) >= LARGE_STONE_R:
+                    rec_layer_heights[k] = round(mc * LARGE_CROWN_SHARE, 2)
+                else:
+                    rec_layer_heights[k] = round(mc * 1.02, 2) if has_pr else round(castle.castle_height(mc), 2)
     avg_round = float(rd.mean()) if len(rd) else None
     # Keep trimmed domes plump and rounded even when the input prongs were already rounded.
     rec_round = 0.8 if (avg_round is not None and avg_round >= 0.6) else 0.75

@@ -252,6 +252,17 @@ def process(input_path: str, output_path: str, prong_height_mm: float,
             entry.update(info)
             if v is not None:
                 replacements[key] = trimesh.Trimesh(v, f, process=False)
+                if getattr(pp, "claw", False) and finish == "dome" and h0 is not None:
+                    try:                           # a long claw cut short stands beside its stone: bend the tip in over it
+                        si = max(h0["idxs"], key=lambda i: frames[i].radius)
+                        if float(plane[1] @ frames[si].normal) > 0.999:
+                            gf = gem_fit.setdefault(si, _GemFit(frame_parts[si]))
+                            bent, lean = trimmer.lean_claw(replacements[key], frames[si], frame_parts[si].mesh, gf.solid())
+                            if bent is not None:
+                                replacements[key] = bent
+                                entry["claw_lean_mm"] = round(lean, 3)
+                    except Exception as e:
+                        log.warning("claw lean failed on object %s: %s", key, e)
         if pi is not None and h0 is not None:
             m1 = replacements.get(pi)
             h1 = _heights(m1, frames, h0["idxs"]) if m1 is not None else h0
