@@ -115,9 +115,9 @@ def _taubin(mesh: trimesh.Trimesh, weights: np.ndarray, iters=8, lam=0.5, mu=-0.
     mesh.vertices = v
 
 
-def refine_local(v: np.ndarray, f: np.ndarray, max_edge: float, zone: np.ndarray, iters: int = 5):
+def refine_local(v: np.ndarray, f: np.ndarray, max_edge: float, zone, iters: int = 5):
     """Conformal local refinement: split every edge longer than `max_edge` whose two endpoints are inside
-    `zone` (bool per vertex). Neighbouring faces are re-triangulated so the mesh stays watertight, and
+    `zone` (bool per vertex, or a function (points, edges, lengths) -> which edges to split). Neighbouring faces are re-triangulated so the mesh stays watertight, and
     nothing outside the zone is touched."""
     v = np.asarray(v, float)
     f = np.asarray(f, np.int64)
@@ -128,13 +128,13 @@ def refine_local(v: np.ndarray, f: np.ndarray, max_edge: float, zone: np.ndarray
         uniq, inv = np.unique(flat, axis=0, return_inverse=True)
         inv = inv.reshape(-1, 3)
         length = np.linalg.norm(v[uniq[:, 0]] - v[uniq[:, 1]], axis=1)
-        split = (length > max_edge) & zone[uniq[:, 0]] & zone[uniq[:, 1]]
+        split = (length > max_edge) & (zone(v, uniq, length) if callable(zone) else zone[uniq[:, 0]] & zone[uniq[:, 1]])
         if not split.any():
             break
         mid_id = np.full(len(uniq), -1, np.int64)
         mid_id[split] = len(v) + np.arange(split.sum())
         v = np.vstack([v, 0.5 * (v[uniq[split, 0]] + v[uniq[split, 1]])])
-        zone = np.concatenate([zone, np.ones(int(split.sum()), bool)])
+        zone = zone if callable(zone) else np.concatenate([zone, np.ones(int(split.sum()), bool)])
         s = split[inv]                                                           # (nf, 3) which edges split
         m = mid_id[inv]                                                          # midpoint vertex per edge
         n_split = s.sum(1)
@@ -178,15 +178,22 @@ def trim_and_polish(prong: trimesh.Trimesh, origin, normal, roundness: float = 0
     dd = (out.vertices - origin) @ normal
     cap = out.vertices[np.abs(dd) < 1e-4]
     if len(cap) >= 3 and roundness > 0:
-        ctr = cap.mean(0)
+        # centre and directions come from the area of the cut, not from its corner points: those crowd where the mesh is
+        # fine and would pull the round tip off the prong's axis
+        t = out.vertices[out.faces[(np.abs(dd) < 1e-4)[out.faces].all(1)]]
+        a = 0.5 * np.linalg.norm(np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0]), axis=1)
+        if a.sum() < 1e-6:                                # no flat cut left: fall back to its corner points
+            t, a = np.repeat(cap[:, None], 3, axis=1), np.ones(len(cap))
+        ctr = (t.mean(1) * a[:, None]).sum(0) / a.sum()
         # the cut section is a circle for a flat cut but an ellipse for an angled one: fit its two half-axes so the
         # dome covers the whole section (otherwise a flat ledge is left on the long side)
         e1 = np.cross(normal, [1.0, 0, 0] if abs(normal[0]) < 0.9 else [0, 1.0, 0])
         e1 /= np.linalg.norm(e1)
         e2 = np.cross(normal, e1)
-        q = np.c_[(cap - ctr) @ e1, (cap - ctr) @ e2]
-        _, _, vt = np.linalg.svd(q, full_matrices=False)
-        ax0 = vt[0, 0] * e1 + vt[0, 1] * e2
+        q = np.stack([(t - ctr) @ e1, (t - ctr) @ e2], -1)
+        s = np.einsum("i,ijk,ijl->kl", a, q, q) + np.einsum("i,ik,il->kl", a, q.sum(1), q.sum(1))      # second moments
+        long = np.linalg.eigh(s)[1][:, -1]
+        ax0 = long[0] * e1 + long[1] * e2
         ax1 = np.cross(normal, ax0)
         sa = float(np.abs((cap - ctr) @ ax0).max())
         sb = max(float(np.abs((cap - ctr) @ ax1).max()), 1e-3)
@@ -247,3 +254,57 @@ def trim_job(job):
         return key, info, np.asarray(out.vertices), np.asarray(out.faces)
     except Exception as e:
         return key, {"status": "untouched", "reason": str(e)}, None, None
+
+
+CLAW_COVER = 0.9           # a leaned claw tip ends with its middle this many tip half-widths inside the stone's outline
+CLAW_MAX_LEAN = 1.6        # and is never moved by more than this many half-widths
+
+
+def lean_claw(mesh: trimesh.Trimesh, frame, gem: trimesh.Trimesh, gem_solid=None):
+    """Bend the cut tip of a long claw in over its stone. Such a claw holds the stone with the part that curls over the
+    crown; cut lower down it is left standing beside the girdle, holding nothing. The tip is pushed towards the stone's
+    axis, nothing at 0.6 tip heights under the girdle and growing with the square of the height above that, so the
+    stem keeps its place and the tip height does not change. Stone the claw did not already sit in is then taken out
+    of it, so the tip rests on the crown. Returns (mesh, lean in mm), or (None, 0.0) when there is nothing to do."""
+    n, c = np.asarray(frame.normal, float), np.asarray(frame.center, float)
+    v = np.asarray(mesh.vertices, float)
+    h = (v - c) @ n
+    H = float(h.max()) - frame.girdle_h
+    if H < 0.1:
+        return None, 0.0
+    seg = trimesh.intersections.mesh_plane(mesh, n, c + n * (frame.girdle_h + 0.5 * H))
+    if not len(seg):
+        return None, 0.0
+    ln = np.linalg.norm(seg[:, 1] - seg[:, 0], axis=1)
+    if ln.sum() < 1e-6:
+        return None, 0.0
+    mid = (seg.mean(1) * ln[:, None]).sum(0) / ln.sum() - c
+    u = mid - n * float(mid @ n)
+    r_c = float(np.linalg.norm(u))
+    if r_c < 1e-6:
+        return None, 0.0
+    u /= r_c
+    w = np.cross(n, u)
+    pts = seg.reshape(-1, 3) - c
+    a = 0.5 * float((pts @ u).max() - (pts @ u).min())
+    g = np.asarray(gem.vertices, float) - c
+    beside = np.abs(g @ w) <= max(a, 0.25 * frame.radius)
+    if a < 0.05 or not beside.any():
+        return None, 0.0
+    r_g = float((g[beside] @ u).max())                               # the stone's outline where this claw stands
+    lean = float(np.clip((r_c - r_g) + CLAW_COVER * a, 0.0, CLAW_MAX_LEAN * a))
+    if lean < 0.02:
+        return None, 0.0
+    t = np.clip((h - (frame.girdle_h - 0.6 * H)) / (1.6 * H), 0.0, 1.0)
+    bent = trimesh.Trimesh(v - np.outer(lean * t * t, u), np.asarray(mesh.faces), process=False)
+    if gem_solid is not None:
+        try:
+            cut = _to_manifold(bent) - (gem_solid - _to_manifold(mesh))
+            parts = cut.decompose()
+            if parts:
+                best = _from_manifold(max(parts, key=lambda m: m.volume()))
+                if best.is_watertight and best.volume > 0.5 * abs(bent.volume):
+                    bent = best
+        except Exception:
+            pass                                                     # the bent claw as it is still holds the stone
+    return (bent, lean) if bent.is_watertight else (None, 0.0)

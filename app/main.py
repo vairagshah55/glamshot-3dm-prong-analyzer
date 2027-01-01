@@ -12,7 +12,7 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from starlette.background import BackgroundTask
 
-from . import multisolid_api, parser
+from . import multisolid_api, parser, shading
 from .compare import compare
 from .logging_setup import configure_logging
 from .pipeline import process
@@ -164,9 +164,7 @@ def _untransform_parts(parts, inv_T, repl=None):
         m = out.get(p.index, p.mesh)
         if m is None or not len(m.faces):
             continue
-        mc = m.copy()
-        mc.apply_transform(inv_T)
-        out[p.index] = mc
+        out[p.index] = shading.moved(m, inv_T)
     return out
 
 
@@ -480,6 +478,8 @@ def api_preview_mesh_nurbs(job: str):
         _, parts, _ = parser.load(src)
         with np.load(pv_cache) as d:
             m_nurbs = trimesh.Trimesh(d["v"].astype(np.float64), d["f"].astype(np.int64), process=False)
+            if "n" in d.files:
+                m_nurbs.metadata[shading.KEY] = d["n"]
             seams = d["s"].astype(np.float64).reshape(-1, 3)
         metal_ids = _load_metal_ids(tmp)
         metal = [p for p in parts if p.mesh is not None and len(p.mesh.faces) and (

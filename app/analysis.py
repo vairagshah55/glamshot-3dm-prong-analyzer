@@ -11,6 +11,10 @@ from scipy.spatial import ConvexHull
 from . import castle, geometry_engine as ge
 
 
+LARGE_STONE_R = 2.5        # mm: from this stone radius up, claws end on the crown, well below the table
+LARGE_CROWN_SHARE = 0.56   # their finished height as a share of the crown; hand-finished AJLRG-212: 0.70 mm on a 1.25 mm crown
+
+
 def _tip_shape(mesh: trimesh.Trimesh, n: np.ndarray):
     """(roundness 0..1, tip radius mm) of the prong's top end along `n`. roundness 0 = flat cut, 1 = domed."""
     top = float((mesh.vertices @ n).max())
@@ -51,12 +55,11 @@ def analyze(parts) -> dict:
         idxs = ge.associate(p.mesh, frames, n_samples=1000)
         if not idxs:
             continue
-        og, n = ge.choose_plane(frames, idxs, 0.0, "above_girdle")
-        ot, _ = ge.choose_plane(frames, idxs, 0.0, "above_table")
-        top = float((p.mesh.vertices @ n).max())
+        og, n = ge.choose_plane(frames, idxs, 0.0, "above_girdle", prong=p.mesh)
+        ot, n2 = ge.choose_plane(frames, idxs, 0.0, "above_table", prong=p.mesh)
         rnd, rad = _tip_shape(p.mesh, n)
-        items.append({"i": p.index, "h_girdle": round(top - float(og @ n), 3),
-                      "h_table": round(top - float(ot @ n), 3),
+        items.append({"i": p.index, "h_girdle": round(float(((p.mesh.vertices - og) @ n).max()), 3),
+                      "h_table": round(float(((p.mesh.vertices - ot) @ n2).max()), 3),
                       "roundness": None if rnd is None else round(rnd, 2),
                       "tip_radius": None if rad is None else round(rad, 3)})
     out = {"prongs_total": len(prongs), "prongs_matched": len(items), "gems": len(frames), "items": items}
@@ -100,7 +103,10 @@ def analyze(parts) -> dict:
             mc = float(np.median([x.table_h - x.girdle_h for x in fl]))
             has_pr = sum(1 for x in fl if _gem_has_standalone_prong(x)) >= max(1, len(fl) // 2)
             if len(by_layer) > 1 or (has_pr and float(np.median([x.radius for x in fl])) < 1.1):
-                rec_layer_heights[k] = round(mc * 1.02, 2) if has_pr else round(castle.castle_height(mc), 2)
+                if has_pr and float(np.median([x.radius for x in fl])) >= LARGE_STONE_R:
+                    rec_layer_heights[k] = round(mc * LARGE_CROWN_SHARE, 2)
+                else:
+                    rec_layer_heights[k] = round(mc * 1.02, 2) if has_pr else round(castle.castle_height(mc), 2)
     avg_round = float(rd.mean()) if len(rd) else None
     # Keep trimmed domes plump and rounded even when the input prongs were already rounded.
     rec_round = 0.8 if (avg_round is not None and avg_round >= 0.6) else 0.75

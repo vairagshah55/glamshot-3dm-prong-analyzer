@@ -9,16 +9,17 @@ import manifold3d as m3d
 from . import trimmer
 
 SMALL_STONE_R = 1.1      # mm: up to this stone radius, prongs cut from the band follow castle_height()
-MAX_RAISE_MM = 0.12      # never build a tip more than this above the metal in the file
+CROWN_SHARE = 1.10       # finished height of these prongs as a share of the crown (girdle to table)
+MAX_RAISE_MM = 0.18      # never build a tip more than this above the metal in the file
 STEP_MM = 0.014          # size of one dome layer along the curve; the smoothing that follows removes the steps
 MAX_HALF_WIDTH_MM = 0.30 # wider metal keeps a level middle and only rounds over its rim
 _ROUND = m3d.JoinType.Round
 
 
 def castle_height(crown_h: float) -> float:
-    """Finished tip height above the girdle. 0.85 x crown is what the hand-finished reference ring measures
-    (0.26 mm on 1.65-1.85 mm stones): just under the table, so the stone is held and still stands proud."""
-    return max(0.14, 0.85 * float(crown_h))
+    """Finished tip height above the girdle: a little above the table, 0.32 to 0.36 mm on 1.65-1.85 mm stones. The
+    hand-finished reference ring has 0.85 x crown (0.26 mm); the customer asked for higher ones (2026-12-30)."""
+    return max(0.14, CROWN_SHARE * float(crown_h))
 
 
 def _half_width(cs) -> float:
@@ -90,22 +91,28 @@ def dome_tools(static: m3d.Manifold, zones: list[dict], frames: list, sigma_mm: 
             w = _half_width(comp)
             if w < 0.03:
                 continue
-            rise = min(0.75 * w, 0.65 * z["apex"])
+            rise = min(0.95 * w, 0.65 * z["apex"])                                # nearly a quarter circle
             top = _top_height(z, sigma_mm, w, rise)
-            h0 = min(top - rise, float(z["cur_top"]) - 0.03)                      # start on metal that is really there
-            rise = top - h0
+            # the dome stands on a straight piece of the prong's own outline: stretching the dome itself makes a slanted fin
+            h1 = top - rise
+            h0 = min(h1, float(z["cur_top"]) - 0.03)                              # start on metal that is really there
+            # the flat top of such a prong follows the band and falls away from the stone: go down to where it is still whole
+            while h0 > h_probe and (local.slice(h0) ^ own).area() < 0.95 * area:
+                h0 = max(h0 - 0.01, h_probe)
             foot = local.slice(h0).simplify(0.002) ^ comp.offset(0.02, _ROUND)   # outline where the dome starts
             if foot.is_empty():
                 continue
             foot = foot.offset(0.004, _ROUND)
             k = max(6, int(np.ceil(0.5 * np.pi * max(w, rise) / STEP_MM)))
+            if h1 > h0 + 1e-3:
+                adds.append((foot ^ side).extrude(h1 - h0 + 0.02).translate([0, 0, h0 - 0.02]).transform(fwd))
             built = False
             for i in range(k):
                 a0, a1 = 0.5 * np.pi * i / k, 0.5 * np.pi * (i + 1) / k        # equal steps along the ellipse: no wide terraces on top
                 ring = foot.offset(-w * (1.0 - np.cos(0.5 * (a0 + a1))), _ROUND) ^ side
                 if ring.is_empty():
                     break
-                adds.append(ring.extrude(rise * np.sin(a1) + 0.02).translate([0, 0, h0 - 0.02]).transform(fwd))
+                adds.append(ring.extrude(rise * np.sin(a1) + 0.02).translate([0, 0, h1 - 0.02]).transform(fwd))
                 built = True
             if built:
                 prongs += 1

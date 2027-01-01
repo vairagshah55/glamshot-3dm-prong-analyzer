@@ -1,7 +1,7 @@
 """Compact mesh payload for the browser 3D preview."""
 import base64
 import numpy as np
-from . import parser, geometry_engine as ge
+from . import parser, shading, geometry_engine as ge
 
 
 def _b64(a):
@@ -29,9 +29,11 @@ def from_parts(parts, replacements=None, only_changed: bool = False) -> dict:
         if m is None:
             skipped += 1
             continue
+        drawn = shading.per_point(m) if p.kind != "GEM" else None        # facets of a stone are flat anyway
+        v, n, f = drawn if drawn is not None else (m.vertices, None, m.faces)
         out.append({"i": p.index, "name": p.name, "layer": p.layer, "kind": p.kind, "color": p.color,
-                    "v": _b64(m.vertices.astype(np.float32)), "f": _b64(m.faces.astype(np.uint32)),
-                    "nv": len(m.vertices), "nf": len(m.faces)})
+                    "v": _b64(v.astype(np.float32)), "f": _b64(f.astype(np.uint32)), "nv": len(v), "nf": len(f),
+                    **({} if n is None else {"n": _b64(n)})})
     vis = [p for p in parts if p.kind != "HIDDEN"]
     return {"objects": out, "skipped": skipped,
             "counts": {k: sum(1 for p in vis if p.kind == k) for k in ("GEM", "PRONG", "STATIC")}}

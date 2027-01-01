@@ -14,11 +14,12 @@ import time
 import numpy as np
 import rhino3dm
 from scipy.optimize import least_squares
+from scipy.spatial import cKDTree
 import trimesh
 import vtk
 from vtk.util import numpy_support as vn
 
-from . import brep3dm, quad_layout as ql, surface_polish as sp
+from . import brep3dm, quad_layout as ql, shading, surface_polish as sp
 from .logging_setup import get_logger
 
 log = get_logger()
@@ -1022,13 +1023,23 @@ def _quad_breps(metal_mesh: trimesh.Trimesh, total_quads: int = 60000,
     return (breps, stats, previews) if return_preview else (breps, stats)
 
 
-def _large_face_brep(comp: trimesh.Trimesh):
+def _known_directions(mesh: trimesh.Trimesh, comp: trimesh.Trimesh):
+    """The true surface directions kept with `mesh`, for the points of its shell `comp` (a repaired shell may have a few new
+    points: they get the direction their triangles suggest). None when the mesh has none."""
+    s = shading.of(mesh)
+    if s is None or s.ndim != 2:
+        return None
+    d, j = cKDTree(mesh.vertices).query(comp.vertices)
+    return np.where((d < 1e-6)[:, None], s[j] / shading.STEP, comp.vertex_normals)
+
+
+def _large_face_brep(comp: trimesh.Trimesh, directions=None):
     """(Brep, stats, preview mesh, seam lines) for one closed shell, as few large trimmed faces (surface_fit)."""
     from . import surface_fit
-    brep, info = surface_fit.fit_brep(comp.vertices, comp.faces)
+    brep, info = surface_fit.fit_brep(comp.vertices, comp.faces, N=directions)
     if brep is None or not brep.IsValid or not brep.IsSolid:
         raise RuntimeError("large-face solid is not valid: " + (brep.IsValidWithLog[1][:200] if brep is not None else "not built"))
-    pv = trimesh.Trimesh(info["verts"], np.asarray(comp.faces), process=False)
+    pv = shading.attach(trimesh.Trimesh(info["verts"], np.asarray(comp.faces), process=False), info["normals"])
     vol, vol_in = sp._signed_volume(pv), sp._signed_volume(comp)
     if vol <= 0 or abs(vol - vol_in) > 0.02 * abs(vol_in):
         raise RuntimeError(f"large-face solid changed the volume from {vol_in:.3f} to {vol:.3f} mm3")
@@ -1077,7 +1088,7 @@ def mesh_to_nurbs_breps(metal_mesh: trimesh.Trimesh, total_quads: int = 60000, p
     for ci, (comp, tq) in enumerate(zip(parts, _allocate_quads(parts, total_quads))):
         log.info("[mesh-to-nurbs] comp %d/%d: tris=%d area=%.1f, large faces", ci + 1, len(parts), len(comp.faces), comp.area)
         try:
-            brep, st, pv, seams = _large_face_brep(comp)
+            brep, st, pv, seams = _large_face_brep(comp, _known_directions(metal_mesh, comp))
             net = {"seams": seams}
         except Exception as exc:                                     # any failure here has a slower, proven alternative
             log.exception("[mesh-to-nurbs] large faces failed on component %d; using the quad grid", ci + 1)
@@ -1266,15 +1277,15 @@ def convert_3dm(mesh_3dm_path: str, out_nurbs_3dm_path: str, total_quads: int = 
         tm, _ = parser.geometry_to_mesh(rm, scale)
         if tm is None or not len(tm.faces):
             raise ValueError(f"Metal mesh object {oid} yielded no triangles")
+        if len(rm.Normals) == len(tm.vertices):                      # the smoothing step saved the true surface directions
+            shading.attach(tm, [[q.X, q.Y, q.Z] for q in (rm.Normals[i] for i in range(len(rm.Normals)))])
         if T_inv is not None:
-            tm = tm.copy()
-            tm.apply_transform(T_inv)
+            tm = shading.moved(tm, T_inv)
         extras = []
         if preview_cache_path:
             breps, st, prevs = mesh_to_nurbs_breps(tm, total_quads=total_quads, pack_faces=pack_faces, return_preview=True, extras=extras, layout=layout)
             if T_flat is not None:
-                for pm in prevs:
-                    pm.apply_transform(T_flat)
+                prevs = [shading.moved(pm, T_flat) for pm in prevs]
             pv_meshes.extend(prevs)
         else:
             breps, st = mesh_to_nurbs_breps(tm, total_quads=total_quads, pack_faces=pack_faces, extras=extras, layout=layout)
@@ -1334,8 +1345,10 @@ def convert_3dm(mesh_3dm_path: str, out_nurbs_3dm_path: str, total_quads: int = 
         os.replace(tmp_3dm, out_nurbs_3dm_path)
         if preview_cache_path and pv_meshes:
             comb = pv_meshes[0] if len(pv_meshes) == 1 else trimesh.util.concatenate(pv_meshes)
+            dirs = [shading.of(pm) for pm in pv_meshes]
             np.savez(tmp_pv, v=np.asarray(comb.vertices, np.float32), f=np.asarray(comb.faces, np.uint32),
-                     s=np.concatenate(seam_lines).astype(np.float32))
+                     s=np.concatenate(seam_lines).astype(np.float32),
+                     **({"n": np.concatenate(dirs)} if all(d is not None and d.ndim == 2 for d in dirs) else {}))
             os.replace(tmp_pv, preview_cache_path)
     finally:
         for tp in (tmp_3dm, tmp_pv):

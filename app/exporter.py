@@ -5,6 +5,8 @@ import numpy as np
 import rhino3dm
 import trimesh
 
+from . import shading
+
 
 def to_rhino_mesh(mesh: trimesh.Trimesh, scale_mm_per_unit: float) -> rhino3dm.Mesh:
     rm = rhino3dm.Mesh()
@@ -12,7 +14,12 @@ def to_rhino_mesh(mesh: trimesh.Trimesh, scale_mm_per_unit: float) -> rhino3dm.M
         rm.Vertices.Add(float(x), float(y), float(z))
     for a, b, c in mesh.faces:
         rm.Faces.AddFace(int(a), int(b), int(c))
-    rm.Normals.ComputeNormals()
+    n = shading.of(mesh)
+    if n is not None and n.ndim == 2:                       # the true directions of the smooth surface: no facets when shaded
+        for x, y, z in (n / shading.STEP).tolist():
+            rm.Normals.Add(x, y, z)
+    else:
+        rm.Normals.ComputeNormals()
     rm.Compact()
     return rm
 

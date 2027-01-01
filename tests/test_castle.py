@@ -45,6 +45,66 @@ def test_low_castle_prongs_get_a_dome_and_keep_their_height():
     assert _top(flat, 0.0, 0.95) - max(_top(flat, dx, 0.95) for dx in (-0.2, 0.2)) < 0.02      # smoothing alone leaves it flat
 
 
+def test_default_height_is_a_little_above_the_table():
+    from app import analysis, parser
+    g, fr = _stone()
+    crown = fr.table_h - fr.girdle_h
+    assert 1.05 * crown < castle.castle_height(crown) < 1.2 * crown
+    other, _ = _stone(8.0, 1.3)
+    part = lambda i, layer, m: parser.Part(i, str(i), "", layer, m, "GEM")
+    body = parser.Part(2, "2", "", "Metal", _posts(top=0.2), "STATIC")
+    post = trimesh.creation.cylinder(radius=0.3, height=3.0)
+    post.apply_translation([8.0, 1.4, 0.5])
+    a = analysis.analyze([part(0, "small", g), part(1, "big", other), body, parser.Part(3, "3", "", "Prongs", post, "PRONG")])
+    assert abs(a["rec_layer_heights"]["small"] - castle.castle_height(crown)) < 0.006       # what the page suggests
+
+
+def test_prong_with_a_sloping_top_keeps_its_full_width():
+    """The flat tops follow the band and fall away from the stone. The raised dome must still cover the whole prong."""
+    _, fr = _stone()
+    cut = trimesh.creation.box([4, 6, 2])
+    cut.apply_transform(trimesh.transformations.rotation_matrix(np.radians(9), [0, 1, 0]))
+    cut.apply_translation([0.0, 0.0, 1.17])                              # top from about 0.21 down to 0.13 across the prong
+    body = trimmer._from_manifold(trimmer._to_manifold(_posts(top=0.5)) - trimmer._to_manifold(cut))
+    v = body.vertices
+    assert v[v[:, 0] < -0.2, 2].max() - v[v[:, 0] > 0.2, 2].max() > 0.05
+    out, st = sp.unify_and_smooth([body], [fr], static_meshes=[body], retainer_heights=[0.34], **KW)
+    assert st["castle_prongs_domed"] == 2 and out.is_watertight, st
+    left, mid, right = (_top(out, x, 0.95) for x in (-0.15, 0.0, 0.15))
+    assert abs(mid - 0.34) < 0.03 and abs(left - right) < 0.02, (left, mid, right)            # level, no slanted fin
+    assert 0.005 < mid - max(left, right) < 0.09
+
+
+def test_bead_rounding_leaves_prongs_alone_that_get_a_dome(tmp_path):
+    """The "hand-finished preset" also ticks bead rounding. Done first, it melted the small prongs into thin, uneven ones."""
+    import rhino3dm
+    from app.exporter import to_rhino_mesh
+    from app.pipeline import process
+    g, fr = _stone()
+    src, f = str(tmp_path / "in.3dm"), rhino3dm.File3dm()
+    f.Settings.ModelUnitSystem = rhino3dm.UnitSystem.Millimeters
+    post = trimesh.creation.cylinder(radius=0.3, height=3.0)
+    post.apply_translation([1.05, 0.0, 0.5])
+    for name, m in (("Gems", g), ("Shank", _posts(top=0.2)), ("Prongs", post)):
+        layer, at = rhino3dm.Layer(), rhino3dm.ObjectAttributes()
+        layer.Name = name
+        at.LayerIndex, at.Name = f.Layers.Add(layer), name.lower()
+        f.Objects.AddMesh(to_rhino_mesh(m, 1.0), at)
+    assert f.Write(src, 7)
+    tops = []
+    for beads in (False, True):
+        dst = str(tmp_path / f"out{beads}.3dm")
+        rep = process(src, dst, 0.01, mode="above_table", blend=True, round_beads=beads)
+        assert rep["beads_rounded"] == 0, rep
+        out = max((o.Geometry for o in rhino3dm.File3dm.Read(dst).Objects if isinstance(o.Geometry, rhino3dm.Mesh)
+                   and o.Attributes.Name != "gems"), key=lambda m: len(m.Vertices))
+        v = np.array([[p.X, p.Y, p.Z] for p in out.Vertices])
+        near = lambda x, y: float(v[np.hypot(v[:, 0] - x, v[:, 1] - y) < 0.05, 2].max())
+        tops.append([near(x, y) for y in (0.95, -0.95) for x in (-0.15, 0.0, 0.15)])
+    assert np.abs(np.subtract(*tops)).max() < 0.005, tops
+    assert min(tops[0]) > fr.table_h - fr.girdle_h - 0.05, tops             # high and full width
+
+
 def test_tall_castle_prongs_come_down_to_a_dome():
     _, fr = _stone()
     crown = fr.table_h - fr.girdle_h
@@ -87,7 +147,7 @@ def test_shared_post_between_two_stones_is_worked_on_once():
     parts = m3d.Manifold.cube([0.4, 0.5, 1.0]).translate([0.8, -0.25, -0.8]) + m3d.Manifold.cube([2.6, 0.9, 0.5]).translate([-0.3, -0.45, -1.2])
     body = trimmer._from_manifold(parts)
     out, st = sp.unify_and_smooth([body], [a, b], static_meshes=[body], **KW)
-    want = castle.castle_height(a.table_h - a.girdle_h)
+    want = min(castle.castle_height(a.table_h - a.girdle_h), 0.2 + castle.MAX_RAISE_MM)         # the post is 0.2 mm high in the file
     assert out.is_watertight and abs(_top(out, 1.0, 0.0) - want) < 0.03, (_top(out, 1.0, 0.0), want, st)
 
 

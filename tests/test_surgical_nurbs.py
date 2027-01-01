@@ -209,7 +209,7 @@ def test_mixed_stone_rec_layer_heights_and_shallow_bore_detection():
         s = target_r / ge.analyze_gem(g).radius
         g.apply_scale(s)
         return g
-    # 1) Mixed stone layers: big stones get crown_h + 0.05, small stones end just under the table
+    # 1) Mixed stone layers: big stones get crown_h + 0.05, small stones end a little above the table
     g_big = _scaled_gem(1.25)
     g_sm = _scaled_gem(0.83)
     p_big = SimpleNamespace(index=0, kind="GEM", layer="Gem 01", mesh=g_big, name="big", obj_id=0)
@@ -221,7 +221,7 @@ def test_mixed_stone_rec_layer_heights_and_shallow_bore_detection():
     assert "Gem 01" in a["rec_layer_heights"] and "Gem 03" in a["rec_layer_heights"]
     sm = ge.analyze_gem(g_sm)
     assert a["rec_layer_heights"]["Gem 01"] > a["rec_layer_heights"]["Gem 03"] + 0.05
-    assert 0.7 * (sm.table_h - sm.girdle_h) < a["rec_layer_heights"]["Gem 03"] < sm.table_h - sm.girdle_h
+    assert 1.0 < a["rec_layer_heights"]["Gem 03"] / (sm.table_h - sm.girdle_h) < 1.2
 
     # 2) Shallow 0.035 mm bore intrusion is caught (matching real ring collet wedges)
     fr = ge.analyze_gem(g_big)
