@@ -199,6 +199,23 @@ def health():
     return {"status": "ok"}
 
 
+@app.post("/api/check")
+def api_check(file: UploadFile = File(...)):
+    """What kind of objects the file holds (closed solid polysurfaces, open ones, meshes, blocks). Nothing is meshed."""
+    from .preview import quick_check
+    tmp = tempfile.mkdtemp()
+    t0 = time.time()
+    try:
+        out = quick_check(_save_upload(file, tmp))
+        log.info("[api/check] %s in %.2fs: %s", file.filename, time.time() - t0, out)
+        return out
+    except Exception as e:
+        log.exception("[api/check] failed: %s", e)
+        raise HTTPException(400, f"could not read file: {e}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 @app.post("/api/preview")
 def api_preview(file: UploadFile = File(...)):
     tmp = tempfile.mkdtemp()
@@ -228,8 +245,9 @@ def api_process(file: UploadFile = File(...), prong_height_mm: float = Form(...)
                 clean_bores: bool | None = Form(None), trim_retainers: bool | None = Form(None),
                 soften_edges: bool | None = Form(None), smooth_metal: bool | None = Form(None),
                 smooth_sigma_mm: float = Form(0.078), smooth_voxel_mm: float = Form(0.036), rhino_version: int = Form(DEFAULT_RHINO),
-                cut_seats: bool = Form(False)):
+                cut_seats: bool = Form(False), multi_solid: bool = Form(False)):
     _validate(prong_height_mm, tip_roundness, mode, finish, quality)
+    nurbs = nurbs or multi_solid                               # the multi-solid file is made by the exact NURBS path
     _check_voxel(smooth_voxel_mm)
     _check_sigma(smooth_sigma_mm)
     _check_rhino_version(rhino_version)
@@ -241,6 +259,8 @@ def api_process(file: UploadFile = File(...), prong_height_mm: float = Form(...)
     job = uuid.uuid4().hex
     try:
         src = _save_upload(file, tmp)
+        if multi_solid:
+            open(os.path.join(tmp, "multi_solid"), "w").close()   # names the download
         log.info(
             "[api/process:%s] start file=%s (%.2f MB) h=%s mode=%s finish=%s round=%.2f q=%s "
             "extend=%s join_metal=%s keep_prongs=%s round_beads=%s lay_flat=%s drop_curves=%s drop_loose=%s drop_thin=%s "
@@ -257,7 +277,7 @@ def api_process(file: UploadFile = File(...), prong_height_mm: float = Form(...)
                          nurbs3dm_path=os.path.join(tmp, "out_nurbs.3dm") if nurbs else None, blend=blend,
                          clean_bores=clean_bores, trim_retainers=trim_retainers, soften_edges=soften_edges,
                          smooth_metal=smooth_metal, smooth_sigma_mm=smooth_sigma_mm,
-                         smooth_voxel_mm=smooth_voxel_mm, cut_seats=cut_seats)
+                         smooth_voxel_mm=smooth_voxel_mm, cut_seats=cut_seats, multi_solid=multi_solid)
         pv = from_parts(parts, repl, only_changed=True)     # the page already has the originals
     except Exception as e:
         log.exception("[api/process:%s] failed after %.2fs: %s", job[:8], time.time() - t0, e)
@@ -342,7 +362,13 @@ def api_preview_nurbs(job: str):
                     except Exception as e:
                         log.warning("[api/preview-nurbs:%s] fine mesh failed on obj %s: %s", job[:8], p.index, e)
         repl = _untransform_parts(parts, _load_inv_lay_flat(tmp), repl)
-        out = from_parts(parts, repl)
+        from .preview import file_check
+        try:
+            info, chk = file_check(model, parts)
+        except Exception:
+            info, chk = None, None
+        out = from_parts(parts, repl, info=info)
+        out["check"] = chk
         log.info("[api/preview-nurbs:%s] done in %.2fs remeshed=%d objects=%d", job[:8], time.time() - t0, remeshed, len(out["objects"]))
         return out
     except Exception as e:
@@ -383,7 +409,8 @@ def api_download_nurbs(job: str):
     path = os.path.join(tmp, "out_nurbs.3dm") if tmp else ""
     if not os.path.exists(path):
         raise HTTPException(404, "unknown or expired job, or no NURBS file was written")
-    return FileResponse(path, filename=f"trimmed_nurbs{_suffix(tmp)}.3dm", media_type="application/octet-stream")
+    name = "trimmed_multi_solid_nurbs" if os.path.exists(os.path.join(tmp, "multi_solid")) else "trimmed_nurbs"
+    return FileResponse(path, filename=f"{name}{_suffix(tmp)}.3dm", media_type="application/octet-stream")
 
 
 @app.get("/api/download-step/{job}")
@@ -541,9 +568,10 @@ def process_3dm(file: UploadFile = File(...), prong_height_mm: float = Form(...)
                 clean_bores: bool | None = Form(None), trim_retainers: bool | None = Form(None),
                 soften_edges: bool | None = Form(None), smooth_metal: bool | None = Form(None),
                 smooth_sigma_mm: float = Form(0.078), smooth_voxel_mm: float = Form(0.036), rhino_version: int = Form(DEFAULT_RHINO),
-                cut_seats: bool = Form(False)):
+                cut_seats: bool = Form(False), multi_solid: bool = Form(False)):
     """Plain API: upload .3dm, get the trimmed .3dm back (nurbs=true returns editable NURBS polysurfaces)."""
     _validate(prong_height_mm, tip_roundness, mode, finish, quality)
+    nurbs = nurbs or multi_solid                               # the multi-solid file is made by the exact NURBS path
     _check_voxel(smooth_voxel_mm)
     _check_sigma(smooth_sigma_mm)
     _check_rhino_version(rhino_version)
@@ -566,7 +594,7 @@ def process_3dm(file: UploadFile = File(...), prong_height_mm: float = Form(...)
                          nurbs_path=None, nurbs3dm_path=nurbs_dst, blend=blend,
                          clean_bores=clean_bores, trim_retainers=trim_retainers, soften_edges=soften_edges,
                          smooth_metal=eff_smooth, smooth_sigma_mm=smooth_sigma_mm,
-                         smooth_voxel_mm=smooth_voxel_mm, cut_seats=cut_seats)
+                         smooth_voxel_mm=smooth_voxel_mm, cut_seats=cut_seats, multi_solid=multi_solid)
     except Exception as e:
         log.exception("[process-3dm] failed after %.2fs: %s", time.time() - t0, e)
         shutil.rmtree(tmp, ignore_errors=True)

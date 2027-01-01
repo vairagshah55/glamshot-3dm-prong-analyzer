@@ -40,16 +40,79 @@ def _volume(shape) -> float:
 def to_solid(brep: rhino3dm.Brep):
     """(shape, is closed valid solid). An open or broken polysurface comes back as the sewn surfaces it has.
     Runs ShapeFix_Shape when a closed Rhino solid fails OpenCascade's initial BRepCheck."""
-    from OCP.ShapeFix import ShapeFix_Shape
     shape = tessellate.brep_to_shape(brep)
-    shells = []
-    ex = TopExp_Explorer(shape, TopAbs_SHELL)
-    while ex.More():
-        shells.append(TopoDS.Shell(ex.Current()))
-        ex.Next()
-    if len(shells) != 1 or not BRep_Tool.IsClosed_s(shells[0]):
+    shells = _shells(shape)
+    if not shells or not all(BRep_Tool.IsClosed_s(s) for s in shells):
+        shells = _resew(shape)                                 # small gaps between surfaces: sew a little wider
+        if not shells:
+            return shape, False
+    solids = [_solid_from_shell(s) for s in shells]
+    if any(s is None for s in solids):
         return shape, False
-    raw_solid = BRepBuilderAPI_MakeSolid(shells[0]).Solid()
+    if len(solids) == 1:
+        return solids[0], True
+    comp = TopoDS_Compound()                                   # several closed shells in one object: a solid each
+    bb = BRep_Builder()
+    bb.MakeCompound(comp)
+    for s in solids:
+        bb.Add(comp, s)
+    return comp, True
+
+
+def _shells(shape) -> list:
+    out, ex = [], TopExp_Explorer(shape, TopAbs_SHELL)
+    while ex.More():
+        out.append(TopoDS.Shell(ex.Current()))
+        ex.Next()
+    return out
+
+
+def _face_count(shape) -> int:
+    n, ex = 0, TopExp_Explorer(shape, TopAbs_FACE)
+    while ex.More():
+        n += 1
+        ex.Next()
+    return n
+
+
+def _resew(shape, tol: float = 1e-2):
+    """Closed shells of an open polysurface sewn with a wider tolerance, or None. Only gaps are closed: every surface
+    must end up in a closed shell and the overall size must not change, so a part with a missing face stays open."""
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_Sewing
+    try:
+        n0 = _face_count(shape)
+        if n0 < 2:
+            return None
+        sew = BRepBuilderAPI_Sewing(tol)
+        ex = TopExp_Explorer(shape, TopAbs_FACE)
+        while ex.More():
+            sew.Add(ex.Current())
+            ex.Next()
+        sew.Perform()
+        r = sew.SewedShape()
+        shells = _shells(r)
+        if not shells or not all(BRep_Tool.IsClosed_s(s) for s in shells):
+            return None
+        if sum(_face_count(s) for s in shells) != n0:
+            return None
+        a, b = _corners(shape), _corners(r)
+        if max(abs(x - y) for x, y in zip(a, b)) > tol:
+            return None
+        return shells
+    except Exception:
+        return None
+
+
+def _corners(shape):
+    b = _bbox(shape)
+    lo, hi = b.CornerMin(), b.CornerMax()
+    return lo.X(), lo.Y(), lo.Z(), hi.X(), hi.Y(), hi.Z()
+
+
+def _solid_from_shell(shell):
+    """A valid closed solid from one closed shell, or None."""
+    from OCP.ShapeFix import ShapeFix_Shape
+    raw_solid = BRepBuilderAPI_MakeSolid(shell).Solid()
     if _volume(raw_solid) < 0:
         raw_solid = TopoDS.Solid(raw_solid.Reversed())
     solid = raw_solid
@@ -60,7 +123,7 @@ def to_solid(brep: rhino3dm.Brep):
     if _volume(solid) < 0:
         solid = TopoDS.Solid(solid.Reversed())
     if BRepCheck_Analyzer(solid).IsValid():
-        return solid, True
+        return solid
     # Try ShapeFix_Shape directly on both the raw solid and the ShapeFix_Solid result (the former rescues
     # cases where ShapeFix_Solid slightly disturbs tolerances — e.g. [36] and [47] on real rings).
     for cand in (raw_solid, solid):
@@ -74,10 +137,10 @@ def to_solid(brep: rhino3dm.Brep):
                 if _volume(fixed) < 0:
                     fixed = fixed.Reversed()
                 if BRepCheck_Analyzer(fixed).IsValid():
-                    return fixed, True
+                    return fixed
         except Exception:
             pass
-    return shape, False
+    return None
 
 
 def _trsf(M) -> gp_Trsf:
@@ -531,7 +594,7 @@ def _work_job(job):
             _W["path"], _W["model"] = path, rhino3dm.File3dm.Read(path)
         b = _as_brep(_W["model"].Objects[index].Geometry)
         s, closed = to_solid(b)
-        if not closed:
+        if not closed or _solid_count(s) != 1:
             wlog.warning("[nurbs-work] obj=%s not a closed solid; skipped", index)
             return index, None
         s = transformed(s, np.diag([scale, scale, scale, 1.0]))
@@ -1037,9 +1100,18 @@ def _write_3dm(model, final, path) -> dict:
     for k in range(len(model.Materials)):
         nf.Materials.Add(model.Materials[k])
     n_mats = len(nf.Materials)
-    res = {"objects": 0, "faces": 0, "invalid": [], "failed": []}
+    res = {"objects": 0, "faces": 0, "solid": 0, "open": [], "invalid": [], "failed": []}
     def add(i, s, strict=False):
         breps = brep3dm.shape_to_breps(s)
+        if _solid_count(s) and any(not (b.IsValid and b.IsSolid) for b in breps):
+            for ts in (2.0, 4.0):                                  # a closed solid that came out open: looser joins
+                try:
+                    alt = brep3dm.shape_to_breps(s, tol_scale=ts)
+                except Exception:
+                    continue
+                if alt and all(b.IsValid and b.IsSolid for b in alt):
+                    breps = alt
+                    break
         if strict and any(not b.IsValid for b in breps):
             raise ValueError("invalid polysurface")
         src = model.Objects[i].Attributes
@@ -1056,6 +1128,12 @@ def _write_3dm(model, final, path) -> dict:
             nf.Objects.AddBrep(b, at)
             res["objects"] += 1
             res["faces"] += len(b.Faces)
+            if b.IsSolid:
+                res["solid"] += 1
+            else:
+                li = src.LayerIndex
+                res["open"].append({"index": int(i), "name": src.Name or "",
+                                    "layer": model.Layers[li].Name if 0 <= li < len(model.Layers) else ""})
             if not b.IsValid:
                 res["invalid"].append(i)
 
@@ -1163,7 +1241,14 @@ def export_step(model, scale: float, parts, planes: dict, roundness: float, out_
                             rep["rim_edges"] += int(note[5:])
                 else:
                     s, closed = to_solid(_as_brep(g))
-                    shapes = [(transformed(s, to_mm), closed)]
+                    s = transformed(s, to_mm)
+                    if closed and _solid_count(s) > 1:         # several closed shells: each its own solid
+                        shapes, ex = [], TopExp_Explorer(s, TopAbs_SOLID)
+                        while ex.More():
+                            shapes.append((ex.Current(), True))
+                            ex.Next()
+                    else:
+                        shapes = [(s, closed)]
                     if i in specs:
                         rep["failed"].append(i)                # written with its original surfaces
             if not shapes:
@@ -1269,6 +1354,8 @@ def export_step(model, scale: float, parts, planes: dict, roundness: float, out_
         if closed and not BRepCheck_Analyzer(s).IsValid():
             rep["invalid"].append(i)
     rep["_preview"] = shown
+    rep["separate"] = not bool(join)                           # True: every part is its own object, nothing fused
+    log.info("[nurbs] %s", "parts kept as separate solids" if rep["separate"] else "metal parts fused on request")
     if brep_path:
         t_w = time.time()
         log.info("[nurbs] writing polysurface .3dm (%d objects) -> %s", len(final), brep_path)

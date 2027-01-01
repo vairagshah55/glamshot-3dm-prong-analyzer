@@ -405,3 +405,168 @@ def test_tiled_isosurface_is_watertight_when_a_face_lies_on_a_sample_plane():
     m = sp._vtk_to_trimesh(poly)
     assert st["tiles"] > 1
     assert m.is_watertight and abs(m.volume) > 0.1
+
+
+def _loose_box_faces(drop=None, shift=0.0):
+    """The six faces of a 2 mm box as unjoined surfaces; drop: index of a face to leave out; shift: gap (mm) opened
+    at the first face."""
+    from OCP.BRep import BRep_Builder
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_Transform
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox
+    from OCP.gp import gp_Trsf, gp_Vec
+    from OCP.TopAbs import TopAbs_FACE
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopoDS import TopoDS_Compound
+    comp, bb = TopoDS_Compound(), BRep_Builder()
+    bb.MakeCompound(comp)
+    ex, k = TopExp_Explorer(BRepPrimAPI_MakeBox(2.0, 2.0, 2.0).Shape(), TopAbs_FACE), 0
+    while ex.More():
+        f = ex.Current()
+        if k == 0 and shift:
+            t = gp_Trsf()
+            t.SetTranslation(gp_Vec(-shift, 0, 0))                # the first face of a box is its x = 0 side
+            f = BRepBuilderAPI_Transform(f, t, True).Shape()
+        if k != drop:
+            bb.Add(comp, f)
+        ex.Next()
+        k += 1
+    return comp
+
+
+@pytest.mark.parametrize("shift", [0.0, 0.005])
+def test_resew_closes_small_gaps_into_one_solid(shift):
+    shells = nurbs._resew(_loose_box_faces(shift=shift))
+    assert shells is not None and len(shells) == 1
+    solid = nurbs._solid_from_shell(shells[0])
+    assert solid is not None and nurbs._volume(solid) == pytest.approx(8.0, rel=0.01)
+    assert nurbs._writable(solid)
+
+
+def test_resew_leaves_a_part_with_a_missing_face_open():
+    assert nurbs._resew(_loose_box_faces(drop=3)) is None
+    assert nurbs._resew(_loose_box_faces(shift=0.2)) is None       # a real opening, not a sewing gap
+
+
+def _mesh_brep_file(path, mesh):
+    f = rhino3dm.File3dm()
+    f.Settings.ModelUnitSystem = rhino3dm.UnitSystem.Millimeters
+    l = rhino3dm.Layer(); l.Name = "Metal"
+    at = rhino3dm.ObjectAttributes()
+    at.LayerIndex = f.Layers.Add(l)
+    at.Name = "part"
+    b = rhino3dm.Brep.CreateFromMesh(to_rhino_mesh(mesh, 1.0), True)
+    assert b is not None
+    f.Objects.AddBrep(b, at)
+    assert f.Write(path, 7)
+    return rhino3dm.File3dm.Read(path)
+
+
+def test_two_closed_shells_in_one_object_become_two_solids(tmp_path):
+    a = trimesh.creation.box((1.0, 1.0, 1.0))
+    b = trimesh.creation.box((1.0, 1.0, 1.0))
+    b.apply_translation((3.0, 0.0, 0.0))
+    model = _mesh_brep_file(str(tmp_path / "in.3dm"), trimesh.util.concatenate([a, b]))
+    out = str(tmp_path / "out_nurbs.3dm")
+    rep = nurbs.export_step(model, 1.0, [], {}, 1.0, None, brep_path=out)
+    b3 = rep["brep3dm"]
+    assert rep["separate"] and rep["solids"] == 2 and rep["open"] == 0, rep
+    assert b3["objects"] == 2 and b3["solid"] == 2 and b3["open"] == [], b3
+    breps = [o.Geometry for o in rhino3dm.File3dm.Read(out).Objects]
+    assert len(breps) == 2 and all(g.IsValid and g.IsSolid for g in breps)
+
+
+def test_open_part_is_written_open_and_reported(tmp_path):
+    box = trimesh.creation.box((1.0, 1.0, 1.0))
+    keep = box.triangles_center[:, 2] < 0.49                       # without its top
+    box = trimesh.Trimesh(box.vertices, box.faces[keep], process=False)
+    model = _mesh_brep_file(str(tmp_path / "in.3dm"), box)
+    out = str(tmp_path / "out_nurbs.3dm")
+    rep = nurbs.export_step(model, 1.0, [], {}, 1.0, None, brep_path=out)
+    b3 = rep["brep3dm"]
+    assert rep["open"] == 1 and b3["solid"] == 0, rep
+    assert [o["name"] for o in b3["open"]] == ["part"] and b3["open"][0]["layer"] == "Metal", b3
+    g = rhino3dm.File3dm.Read(out).Objects[0].Geometry
+    assert not g.IsSolid
+
+
+def test_multi_solid_option_keeps_every_part_separate_even_with_blend(tmp_path):
+    """multi_solid writes each part as its own closed solid although Merge & polish (blend) is on."""
+    from tests.test_pipeline import _brep_prongs_file
+    src = str(tmp_path / "in.3dm")
+    _brep_prongs_file(src, top=2.6)
+    f = rhino3dm.File3dm.Read(src)
+    l = rhino3dm.Layer(); l.Name = "Head"
+    at = rhino3dm.ObjectAttributes()
+    at.LayerIndex = f.Layers.Add(l)
+    r = GIRDLE_R + 0.8
+    f.Objects.AddBrep(_box_brep(-r, -r, -1.4, r, r, -0.6), at)
+    assert f.Write(src, 7)
+    with open(src, "rb") as fh:
+        res = TestClient(app).post("/api/process", files={"file": ("in.3dm", fh)},
+                                   data={"prong_height_mm": "0.35", "blend": "true", "multi_solid": "true"})
+    assert res.status_code == 200, res.text
+    j = res.json()
+    nb = j["report"]["nurbs"]
+    assert nb["separate"] and not nb["joined"], nb
+    assert nb["brep3dm"]["objects"] == 5 and nb["brep3dm"]["solid"] == 5 and nb["brep3dm"]["open"] == [], nb
+    dl = TestClient(app).get("/api/download-nurbs/" + j["job"])
+    assert dl.status_code == 200 and "trimmed_multi_solid_nurbs" in dl.headers.get("content-disposition", "")
+    out = tmp_path / "ms.3dm"
+    out.write_bytes(dl.content)
+    breps = [o.Geometry for o in rhino3dm.File3dm.Read(str(out)).Objects if isinstance(o.Geometry, rhino3dm.Brep)]
+    assert len(breps) == 5 and all(b.IsValid and b.IsSolid for b in breps)
+
+
+def test_file_check_tells_multi_solid_from_one_joined_solid(tmp_path):
+    """The viewer's file check: separate closed metal solids -> multi-solid; one solid, or an open part -> not."""
+    from app import parser
+
+    def check(boxes, mesh=None):
+        path = str(tmp_path / f"c{len(boxes)}{mesh is not None}.3dm")
+        f = rhino3dm.File3dm()
+        f.Settings.ModelUnitSystem = rhino3dm.UnitSystem.Millimeters
+        l = rhino3dm.Layer(); l.Name = "Metal"
+        at = rhino3dm.ObjectAttributes()
+        at.LayerIndex = f.Layers.Add(l)
+        for b in boxes:
+            f.Objects.AddBrep(_box_brep(*b), at)
+        if mesh is not None:
+            f.Objects.AddBrep(rhino3dm.Brep.CreateFromMesh(to_rhino_mesh(mesh, 1.0), True), at)
+        assert f.Write(path, 7)
+        model, parts, _ = parser.load(path)
+        return preview.file_check(model, parts)
+
+    info, chk = check([(0, 0, 0, 1, 1, 1), (3, 0, 0, 4, 1, 1)])
+    assert chk["multi_solid"] and chk["metal_solids"] == 2 and chk["open"] == 0, chk
+    assert all(d["t"].startswith("closed solid polysurface") for d in info.values()), info
+    _, chk = check([(0, 0, 0, 1, 1, 1)])
+    assert not chk["multi_solid"] and chk["metal_solids"] == 1, chk
+    box = trimesh.creation.box((1.0, 1.0, 1.0))
+    box.apply_translation((6.0, 0.0, 0.0))
+    box = trimesh.Trimesh(box.vertices, box.faces[box.triangles_center[:, 2] < 0.49], process=False)
+    info, chk = check([(0, 0, 0, 1, 1, 1), (3, 0, 0, 4, 1, 1)], mesh=box)
+    assert not chk["multi_solid"] and chk["open"] == 1 and chk["metal_other"] == 1, chk
+    assert sum(d["t"].startswith("open polysurface") for d in info.values()) == 1, info
+
+
+def test_quick_check_endpoint_needs_no_meshing(tmp_path):
+    """/api/check reads the object types straight from the file: separate solids -> YES, one solid -> NO."""
+    def post(boxes):
+        path = str(tmp_path / f"q{len(boxes)}.3dm")
+        f = rhino3dm.File3dm()
+        f.Settings.ModelUnitSystem = rhino3dm.UnitSystem.Millimeters
+        l = rhino3dm.Layer(); l.Name = "Metal"
+        at = rhino3dm.ObjectAttributes()
+        at.LayerIndex = f.Layers.Add(l)
+        for b in boxes:
+            f.Objects.AddBrep(_box_brep(*b), at)
+        assert f.Write(path, 7)
+        with open(path, "rb") as fh:
+            r = TestClient(app).post("/api/check", files={"file": ("in.3dm", fh)})
+        assert r.status_code == 200, r.text
+        return r.json()
+
+    c = post([(0, 0, 0, 1, 1, 1), (3, 0, 0, 4, 1, 1)])
+    assert c["quick"] and c["multi_solid"] and c["metal_solids"] == 2 and c["objects"] == 2, c
+    c = post([(0, 0, 0, 1, 1, 1)])
+    assert not c["multi_solid"] and c["metal_solids"] == 1, c

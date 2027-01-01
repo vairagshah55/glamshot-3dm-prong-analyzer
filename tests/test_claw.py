@@ -1,9 +1,10 @@
-"""Long curved claws: found as prongs although their bounding box is fat, and bent in over the stone once cut."""
+"""Long curved claws: found as prongs although their bounding box is fat, and bent in over the stone: pointed ones keep
+their point, blunt ones are cut first. And nothing is drilled where their arms meet under the stone."""
 import manifold3d as m3d
 import numpy as np
 import trimesh
 
-from app import analysis, geometry_engine as ge, parser, trimmer
+from app import analysis, geometry_engine as ge, nurbs_polish, parser, trimmer
 from app.parser import Part
 from tests.test_pipeline import GIRDLE_R, make_gem
 
@@ -17,12 +18,14 @@ def _gem():
     return g
 
 
-def _claw(top=4.5):
-    """A 1.1 mm bar sweeping from under the stone out and up past its girdle to `top`, just outside the girdle."""
-    t = np.linspace(0.0, 1.0, 30)
-    x = 1.0 + (R + 0.35 - 1.0) * np.sin(t * np.pi / 2)
+def _claw(top=4.5, point=False, start=1.0):
+    """A 1.1 mm bar sweeping from under the stone out and up past its girdle to `top`, just outside the girdle.
+    point: its last 2 mm taper to a point."""
+    t = np.linspace(0.0, 1.0, 60 if point else 30)
+    x = start + (R + 0.35 - start) * np.sin(t * np.pi / 2)
     z = -5.0 + (top + 5.0) * (1 - np.cos(t * np.pi / 2))
-    balls = [m3d.Manifold.sphere(0.55, 24).translate([float(a), 0.0, float(b)]) for a, b in zip(x, z)]
+    thick = np.clip((top - z) / 2.0, 0.03, 1.0) ** 0.7 if point else np.ones_like(z)
+    balls = [m3d.Manifold.sphere(0.55 * float(k), 24).translate([float(a), 0.0, float(b)]) for a, b, k in zip(x, z, thick)]
     out = m3d.Manifold()
     for a, b in zip(balls[:-1], balls[1:]):
         out += m3d.Manifold.batch_hull([a, b])
@@ -78,3 +81,40 @@ def test_cut_claw_is_bent_in_over_the_crown():
     assert np.allclose(low(bent).max(0), low(cut).max(0), atol=1e-4)
     shared = lambda m: float((trimmer._to_manifold(m) ^ trimmer._to_manifold(gem)).volume())
     assert shared(bent) <= shared(cut) + 1e-3                          # without cutting further into the stone
+
+
+def test_pointed_claw_is_bent_in_with_its_own_point():
+    gem, claw = _gem(), _claw(point=True)
+    f = ge.analyze_gem(gem)
+    high = 0.56 * (f.table_h - f.girdle_h)
+    bent, lean = trimmer.curl_claw(claw, f, gem, high, trimmer._to_manifold(gem))
+    assert bent is not None and bent.is_watertight and lean > 0.5
+    v, top = bent.vertices, bent.vertices[:, 2].max()
+    z0 = float((f.center + f.normal * f.girdle_h)[2])
+    assert abs(top - z0 - high) < 0.01                                 # exactly as high as asked
+    tip = v[v[:, 2] > top - 0.02].mean(0)
+    assert R - 1.1 < tip[0] < R - 0.3                                  # the point is over the stone
+    width = lambda d: np.ptp(v[np.abs(v[:, 2] - (top - d)) < 0.03][:, 1])
+    assert width(0.05) < 0.6 < 1.0 < width(high)                       # still a point, on a stem as thick as before
+    low = lambda m: m.vertices[m.vertices[:, 2] < z0 - high - 0.1]
+    assert np.allclose(low(bent).min(0), low(claw).min(0), atol=0.01)  # below the bend nothing has moved
+    assert np.allclose(low(bent).max(0)[:2], low(claw).max(0)[:2], atol=0.03)
+
+
+def test_a_blunt_claw_has_no_point_to_keep():
+    gem = _gem()
+    assert trimmer.curl_claw(_claw(), ge.analyze_gem(gem), gem, 1.3)[0] is None
+
+
+def test_no_hole_is_cut_where_the_claw_arms_meet_under_a_large_stone():
+    f = ge.analyze_gem(_gem())
+    turn = lambda m, a: m.copy().apply_transform(trimesh.transformations.rotation_matrix(a, [0, 0, 1]))
+    arms = [turn(_claw(start=0.0), k * np.pi / 2) for k in range(4)]
+    cup = trimesh.creation.annulus(2.6, R + 0.2, 0.8, sections=96)      # the low ring that joins the claws
+    cup.apply_translation([0, 0, -1.1])
+    open_setting = trimesh.util.concatenate(arms + [cup]).subdivide().subdivide()
+    assert nurbs_polish.detect_bores(open_setting, [f]) == []
+    drilled = trimesh.creation.annulus(2.2, R + 0.2, 2.6, sections=96)  # a real hole under the same stone is still found
+    drilled.apply_translation([0, 0, -1.9])
+    found = nurbs_polish.detect_bores(drilled.subdivide().subdivide(), [f])
+    assert len(found) == 1 and abs(found[0]["r_bore"] - 2.2) < 0.02
