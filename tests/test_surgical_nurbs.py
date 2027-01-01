@@ -527,8 +527,8 @@ def test_file_check_tells_multi_solid_from_one_joined_solid(tmp_path):
     """The viewer's file check: separate closed metal solids -> multi-solid; one solid, or an open part -> not."""
     from app import parser
 
-    def check(boxes, mesh=None):
-        path = str(tmp_path / f"c{len(boxes)}{mesh is not None}.3dm")
+    def check(boxes, mesh=None, curve=False):
+        path = str(tmp_path / f"c{len(boxes)}{mesh is not None}{curve}.3dm")
         f = rhino3dm.File3dm()
         f.Settings.ModelUnitSystem = rhino3dm.UnitSystem.Millimeters
         l = rhino3dm.Layer(); l.Name = "Metal"
@@ -538,15 +538,22 @@ def test_file_check_tells_multi_solid_from_one_joined_solid(tmp_path):
             f.Objects.AddBrep(_box_brep(*b), at)
         if mesh is not None:
             f.Objects.AddBrep(rhino3dm.Brep.CreateFromMesh(to_rhino_mesh(mesh, 1.0), True), at)
+        if curve:
+            f.Objects.AddCurve(rhino3dm.LineCurve(rhino3dm.Point3d(0, 0, 5), rhino3dm.Point3d(4, 0, 5)), at)
         assert f.Write(path, 7)
         model, parts, _ = parser.load(path)
-        return preview.file_check(model, parts)
+        info, chk = preview.file_check(model, parts)
+        quick = preview.quick_check(path)
+        assert {k: v for k, v in quick.items() if k != "quick"} == chk, (quick, chk)
+        return info, chk
 
     info, chk = check([(0, 0, 0, 1, 1, 1), (3, 0, 0, 4, 1, 1)])
     assert chk["multi_solid"] and chk["metal_solids"] == 2 and chk["open"] == 0, chk
     assert all(d["t"].startswith("closed solid polysurface") for d in info.values()), info
     _, chk = check([(0, 0, 0, 1, 1, 1)])
     assert not chk["multi_solid"] and chk["metal_solids"] == 1, chk
+    _, chk = check([(0, 0, 0, 1, 1, 1), (3, 0, 0, 4, 1, 1)], curve=True)         # a loose drawing curve is not metal
+    assert chk["multi_solid"] and chk["objects"] == 2 and chk["metal_other"] == 0 and chk["loose"] == 1, chk
     box = trimesh.creation.box((1.0, 1.0, 1.0))
     box.apply_translation((6.0, 0.0, 0.0))
     box = trimesh.Trimesh(box.vertices, box.faces[box.triangles_center[:, 2] < 0.49], process=False)

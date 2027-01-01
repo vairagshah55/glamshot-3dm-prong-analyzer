@@ -66,14 +66,12 @@ def quick_check(path: str) -> dict:
     for i in range(len(model.Objects)):
         ob = model.Objects[i]
         g, a = ob.Geometry, ob.Attributes
-        if a.IsInstanceDefinitionObject or isinstance(g, (rhino3dm.Curve, rhino3dm.Point)):
+        if a.IsInstanceDefinitionObject:
             continue
         try:
             d = _describe(model, g)
         except Exception:
             d = {"t": "unknown", "type": "other", "solid": False, "valid": False, "faces": 0}
-        if d["type"] == "other":
-            continue
         info[i] = d
         text = f"{parser._layer_name(model, a)} {a.Name or ''} {d['t'] if d['type'] == 'block' else ''}"
         kind[i] = "GEM" if parser._has(text, parser.GEM_KW) and not parser._has(text, parser.NOT_GEM_KW) else "STATIC"
@@ -83,6 +81,10 @@ def quick_check(path: str) -> dict:
 
 
 def _summary(info: dict, kind: dict) -> dict:
+    # Loose curves, points and text are drawing help, not metal: many CAD files carry some, and they do not make a
+    # multi-solid file anything else. An object that could not be read at all still counts as a problem.
+    loose = sum(1 for d in info.values() if d["type"] == "other" and d["valid"])
+    info = {i: d for i, d in info.items() if not (d["type"] == "other" and d["valid"])}
     metal = [d for i, d in info.items() if kind.get(i) != "GEM"]
     gems = [d for i, d in info.items() if kind.get(i) == "GEM"]
     nurbs = lambda d: d["type"] in ("brep", "block")
@@ -94,7 +96,7 @@ def _summary(info: dict, kind: dict) -> dict:
            "invalid": sum(1 for d in info.values() if not d["valid"]),
            "metal_solids": sum(1 for d in metal if d["solid"] and nurbs(d)),
            "metal_other": sum(1 for d in metal if not (d["solid"] and nurbs(d))),
-           "gem_solids": sum(1 for d in gems if d["solid"] and nurbs(d)), "gems": len(gems)}
+           "gem_solids": sum(1 for d in gems if d["solid"] and nurbs(d)), "gems": len(gems), "loose": loose}
     chk["multi_solid"] = chk["metal_solids"] >= 2 and chk["metal_other"] == 0
     return chk
 
