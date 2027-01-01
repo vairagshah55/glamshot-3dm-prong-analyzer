@@ -1,6 +1,6 @@
-# GlamShot ring finisher: handoff V3 (2026-12-30)
+# GlamShot ring finisher: handoff V3 (2026-12-30, updated 2027-01-01)
 
-For the next Claude Code session. Read this file first. It covers both branches and is current. Older files:
+For the next Claude Code session. Read this file first, starting with Section 0. Older files:
 
 | File | Use it for |
 |---|---|
@@ -8,7 +8,66 @@ For the next Claude Code session. Read this file first. It covers both branches 
 | `AGENTS.md` (loaded automatically) | Basic description. Outdated in places: test counts, "open questions", and the Rhino.Compute recommendation. Where it disagrees with this file, this file is right. |
 | `CONVERSATION_HANDOFF.md` | History from the first laptop. Rarely needed. |
 
-**Contents:** 1 Goal and rules · 2 The designer's comments, leaning prongs, roughness: fixed on `version1.0` · 3 Git state · 4 Branch `version1.0` · 5 Branch `version2.0-multisolid` · 6 What worked and what failed · 7 Key facts · 8 Run, test, measure · 9 What to do next · 10 Open questions
+**Contents:** 0 State on 2027-01-01 · 1 Goal and rules · 2 The designer's comments, leaning prongs, roughness: fixed on `version1.0` · 3 Git state · 4 Branch `version1.0` · 5 Branch `version2.0-multisolid` · 6 What worked and what failed · 7 Key facts · 8 Run, test, measure · 9 What to do next · 10 Open questions
+
+---
+
+## 0. State on 2027-01-01: everything in one program
+
+**Use the branch `version2.0-multisolid`.** It now holds all work: the one-solid route (page `/`), the multi-solid route (page `/multi`), the teammate's two updates of `new-ring-fix` (`2cd20d7`, `f4f9dea`) and the fixes below. `version1.0` holds the one-solid route with the same fixes, without the multi-solid engine. Where a later section says something else about branches or open work, this section is right.
+
+### 0.1 Second test ring: `AJLRG-212`
+
+- `AJLRG-212 (1).3dm`: raw, Rhino 5, 77 metal solids, 28 stones: one cushion stone 8.65 x 6.76 mm in 4 long pointed claws (#75 to #78), 27 round ones. 40 bead prongs (#7 to #46) on a band (#56), 19 side prongs, 9 side cups, 4 bands.
+- `AJLRG-212 (1) CONV.3dm`: the same ring finished by hand by the designer, 37 meshes with 1.18 million triangles and one solid. It is a real answer sheet, like `Ring V2.3dm` for the first ring. Both are in the project folder, not in git.
+
+### 0.2 What the check of this ring found and how it was solved
+
+| Found | Solved by |
+|---|---|
+| Notches in the four claw arms under the big stone: `detect_bores` took the space between them for a drilled hole | `nurbs_polish._wall_share`: rays from the hole's axis; a hole needs a wall all round (62% of it, 90% under stones from 2.5 mm radius). First ring: 25 of 25 holes kept, lowest share 0.73; the false one had 0.54 |
+| Claw tips cut and capped, in the designer's ring they keep their point | `trimmer.claw_law` and `curl_claw`: from one prong height under the girdle upwards every level moves down and in over the stone, with the claw's own taper. `CLAW_POINT_WORN` makes up for the 0.045 mm that the smoothing takes off a point. Claws without a point still use the teammate's `lean_claw` |
+| The multi-solid route cut claws like prongs | `solids.bend`: moves the control points of the claw's surface along the same law. One surface stays one surface; it follows the law within 0.008 mm; anything with an edge in the bend is refused and cut as before |
+| Page `/multi` could not draw any ring after the merge (surface directions are sent in 16-bit steps now) | both pages use the same format; `test_web_api_from_upload_to_download` checks it. **Tests without a browser did not notice this. Open both pages in a browser after every merge.** |
+| A finished multi-solid file showed holes and notches when it was opened again on page `/` (27 + 21 surfaces missing, tips with slits). **The file was right**, the quick reader for the picture was not | `tessellate.tessellate`: if surfaces are lost, or a closed solid comes out open by more than 0.5 mm, the part is read by `brepread` instead. Raw rings are read as before (at most 0.22 mm open). Picture cache version 4 |
+| The one-solid file of this ring had two face borders that cross beside a shared corner (a 0.06 mm hook). Valid for Rhino, but another CAD program could not fill that surface | `surface_fit.fit_brep`: surfaces whose borders still cross at the end are cut in two and everything is fitted again, at most twice; the best try is written (only when needed; 41 seconds on this ring). On this ring: 2 crossing borders before, 0 after, largest gap 0.020 instead of 0.031 mm. Tried first and removed: straightening both borders beside the corner. It worked on a small example, not on the ring, because the surface itself is bad in that corner |
+| The file check on page `/` counted loose curves as open metal, so the first ring's raw file was called "not multi-solid" | `preview._summary` counts curves, points and text apart ("loose") |
+| Parts named "Stone holder 3" by the multi-solid route were read as stones when the file was opened again | files now say "Collet" and "Row"; `parser.HOLDS_STONES` handles old files |
+| Two different multi-solid results in one program | the teammate's tick box on `/` now calls `multisolid.for_main_page`. Their version (prongs cut, nothing else) runs only if that fails, for resized stones, flat heads, or heights not measured from the girdle |
+
+**Taken from the teammate:** claw recognition (`parser._is_claw`), suggested height 0.56 x crown for stones from 5 mm, the file check line and "Colour each object" on the page, `/api/check`, sewing of parts with small gaps (`nurbs._resew`, not yet used by the multi-solid engine), looser joins as a second try when writing.
+
+### 0.3 Results
+
+Measured with `.cache/handoff/ring2/w/` against the designer's hand-finished rings.
+
+| | `DR100180SB` one-solid | `AJLRG-212` one-solid | `DR100180SB` multi-solid | `AJLRG-212` multi-solid |
+|---|---|---|---|---|
+| Solids, all valid and closed | 1 | 1 | 63 | 77 |
+| Faces / edges | 211 / 793 | 138 / 555 | 1,509 | 939 |
+| Within 0.05 / 0.1 / 0.2 mm, ours to designer | 85.4 / 98.6 / 99.2% | 96.3 / 99.5 / 99.9% | | |
+| The same, designer to ours | 85.8 / 99.1 / 99.9% | (the designer's ring has inner walls) | 87.8 / 99.5 / 100.0% | 97.3 / 99.6 / 100.0% |
+| Surface within 0.01 mm of its CAD place | | | 91% | 96% |
+| Sharp edge rounded | | | 465 of 634 mm | 168 of 236 mm |
+| Parts finished / left as they were | | | 56 / 7 | 75 / 2 |
+| File | 24.9 MB | 35.8 MB | 26.4 MB | 14.0 MB |
+| Time | 8 to 14 min | 10 to 13 min | 5.5 min (10.5 with tests running beside it) | 4.6 min |
+
+Claws of `AJLRG-212`: top 0.701 mm above the girdle (designer 0.702), tip 3.738 mm from the stone's axis (designer 3.727).
+The one-solid file of the first ring has the same 211 faces and 793 edges as the approved version 5: the new claw code does not touch it.
+Editing test on `AJLRG-212` one-solid (18 cuts, holes, balls in a second CAD program): 15 right at the first try. Failed: ball cuts at (-6.96, -4.39, 5.11) and (7.54, 3.43, 5.72), both right after moving the ball by 0.03 mm, and an added ball at (-3.78, 7.32, 2.84), which after moving gives a valid solid with 0.14 mm3 too little. Cuts in half are judged with 0.1 mm3 tolerance, because the volume of this heavier ring (488 mm3) is only measured to about 0.02%.
+Tests: 182 passed on `version2.0-multisolid` (final code, in four groups at the same time, about 8 minutes). `tests/test_mesh_to_nurbs.py` has a 4 minute limit of its own for the slow SubD step: run it alone, it failed once while the computer was busy with other tests. On `version1.0` only the tests of the changed parts were run after the last fixes.
+
+Files for the designer, all Rhino 5, in `.cache/final/`: `DR100180SB_one_solid_rhino5.3dm`, `DR100180SB_multi_solid_rhino5.3dm`, `AJLRG-212_one_solid_rhino5.3dm`, `AJLRG-212_multi_solid_rhino5.3dm`.
+
+### 0.4 Still open
+
+1. **Nobody has opened the new files in real Rhino 5.** First thing to ask the designer.
+2. Stones that are not round get no seat in the multi-solid route (the claws of `AJLRG-212` reach slightly into the cushion stone).
+3. Use `nurbs._resew` in the multi-solid route for parts that arrive with small gaps (now they stay as they are).
+4. More rings in other styles. See also Section 9, items 3, 4, 8, 9 and 10.
+
+**Reports for the boss:** `reports/` (two PDF files and the same as web pages).
 
 ---
 
@@ -42,6 +101,8 @@ For the next Claude Code session. Read this file first. It covers both branches 
 ---
 
 ## 2. The two comments and the leaning prongs (fixed on `version1.0`, 2026-12-30)
+
+*(Since 2027-01-01 these fixes are also in the branch `version2.0-multisolid`, for its page `/`. The multi-solid engine still leaves the step at the row ends, comment 2.1, as it is.)*
 
 The user looked at our file in Rhino on 2026-12-30 and sent two pictures (`.cache/handoff/feedback_1_step_below_last_stone.png`, `feedback_2_small_prong_height.png`). A third fault was found while writing this file. All three are now fixed on `version1.0`; a fourth point (2.4) came later the same day and is fixed too. **`version2.0-multisolid` still has 2.1 and 2.2.** Committed and pushed together after the user agreed (2026-12-30).
 
@@ -112,7 +173,7 @@ Neighbouring faces also meet more smoothly: 90% of the seam points within 1.2 de
 
 ---
 
-## 3. Git state
+## 3. Git state on 2026-12-30 (now see Section 0)
 
 | Branch | State | What it is |
 |---|---|---|
@@ -227,9 +288,8 @@ Each Rhino solid is read exactly into OpenCascade, finished with real CAD operat
 - Creases where parts meet. That is what separate solids means.
 - Small steps between nearly level parts stay sharp on purpose. This is comment 2.1.
 - Slits between twin prongs keep sharp sides. Connectors #53 and #54 are 0.1 mm thin plates; about 5 mm of their edge stays sharp.
-- Stones that are not round get no seat. Rows with more than one line of stones are treated like a band. Neither has been tested.
+- Stones that are not round get no seat. Rows with more than one line of stones are treated like a band.
 - The Gemini helper has never been run with a real key (`GEMINI_API_KEY`), only with recorded answers.
-- This branch does not have the true shading and exact-surface work of `version1.0`.
 
 ### 5.4 Lessons about OpenCascade
 
@@ -302,7 +362,7 @@ Each Rhino solid is read exactly into OpenCascade, finished with real CAD operat
 ## 7. Key facts worth knowing
 
 - **Files checked only with rhino3dm and OpenCascade.** There is no Rhino on this computer. The user's pictures are the only view we have of how it looks in Rhino.
-- **Only one real ring has been tested.** Other styles (one big stone, bezels, channels, engraving, inch files) are untested.
+- **Only two real rings have been tested.** Other styles (bezels, channels, engraving, inch files) are untested.
 - `tessellate.brep_to_shape` is good enough for viewing but not a fair check of our NURBS files: rhino3dm does not give the 2D trims, so it has to guess them. It may print "1 of N surfaces could not be meshed" while the file is fine.
 - OpenCascade's `VolumeProperties` is about 1% off on our fitted faces and makes good cuts look wrong. Measure volumes with a fine mesh.
 - rhino3dm is pinned below version 9 (`requirements.txt`): version 9 broke surface point access. It has no `QuadRemesh`, `ToSubD` or fillet functions.
