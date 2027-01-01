@@ -615,7 +615,7 @@ def _assemble_once(verts, edges, c2, c3, surfs, trims, loops, faces):
     return rhino3dm.CommonObject.Decode({**_ENVELOPE, "data": base64.b64encode(blob).decode("ascii")})
 
 
-def shape_to_breps(shape) -> list:
+def shape_to_breps(shape, tol_scale: float = 1.0) -> list:
     """rhino3dm.Brep for every solid of an OpenCascade shape (faces of loose shells / faces too)."""
     out = []
     ex = TopExp_Explorer(shape, TopAbs_SOLID)
@@ -625,7 +625,7 @@ def shape_to_breps(shape) -> list:
         while fx.More():
             faces.append(TopoDS.Face(fx.Current()))
             fx.Next()
-        out.append(brep_from_faces(faces))
+        out.append(brep_from_faces(faces, tol_scale))
         ex.Next()
     if not out:                                                   # an open shell or loose faces: one polysurface
         faces = []
@@ -634,7 +634,7 @@ def shape_to_breps(shape) -> list:
             faces.append(TopoDS.Face(fx.Current()))
             fx.Next()
         if faces:
-            out.append(brep_from_faces(faces))
+            out.append(brep_from_faces(faces, tol_scale))
     return out
 
 

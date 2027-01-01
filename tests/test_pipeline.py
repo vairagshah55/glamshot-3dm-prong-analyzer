@@ -406,6 +406,7 @@ def test_nurbs_3dm_has_real_polysurfaces(tmp_path):
     _brep_prongs_file(src, top=2.6)
     rep = process(src, dst, HEIGHT, nurbs_path=step, nurbs3dm_path=nurbs3dm)
     assert rep["nurbs"]["brep3dm"]["objects"] == 4 and not rep["nurbs"]["brep3dm"]["invalid"], rep["nurbs"]
+    assert rep["nurbs"]["separate"] and rep["nurbs"]["brep3dm"]["solid"] == 4 and rep["nurbs"]["brep3dm"]["open"] == [], rep["nurbs"]
     f = rhino3dm.File3dm.Read(nurbs3dm)
     breps = [o for o in f.Objects if isinstance(o.Geometry, rhino3dm.Brep)]
     assert len(breps) == 4
