@@ -144,9 +144,10 @@ def test_only_finished_metal_gets_the_finer_picture(tmp_path):
     assert not parser._fitted(type("Brep", (), {"Faces": dense * 25 + ball})())
 
 
-def test_a_part_the_quick_reader_gets_wrong_is_read_exactly(monkeypatch, caplog):
+@pytest.mark.parametrize("fault", ["a surface is lost", "a piece is missing"])
+def test_a_part_the_quick_reader_gets_wrong_is_read_exactly(monkeypatch, caplog, fault):
     """Regression: a finished multi-solid file (thin roundings along every edge) showed holes, some as large as half a band,
-    when it was opened again. The file was right; the quick reader's borders did not fit the surfaces well enough."""
+    or notches in its prong tips, when it was opened again. The file was right; the quick reader's borders did not fit the surfaces well enough."""
     import rhino3dm
     from OCP.BRep import BRep_Builder
     from OCP.TopoDS import TopoDS_Compound
@@ -160,7 +161,7 @@ def test_a_part_the_quick_reader_gets_wrong_is_read_exactly(monkeypatch, caplog)
         c, bb, bare = TopoDS_Compound(), BRep_Builder(), TopoDS_Face()
         bb.MakeCompound(c)
         bb.MakeFace(bare, Geom_Plane(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1)), 1e-7)
-        for f in sides + [bare]:
+        for f in sides + [bare] * (fault == "a surface is lost"):
             bb.Add(c, f)
         return c
 

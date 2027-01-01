@@ -360,22 +360,32 @@ def _mesh(shape, deflection: float, angle: float, fine_light: bool) -> int:
     return _fill_lost(shape, deflection, angle)
 
 
+def _open_length(m: trimesh.Trimesh) -> float:
+    """Length of the mesh's open border: 0 for a closed mesh, far more than a hairline when a piece of a surface is missing."""
+    e, n = np.unique(m.edges_sorted, axis=0, return_counts=True)
+    e = m.vertices[e[n == 1]]
+    return float(np.linalg.norm(e[:, 1] - e[:, 0], axis=1).sum())
+
+
 def tessellate(brep: rhino3dm.Brep, deflection: float = 0.01, angle: float = 0.3, fine_light: bool = False) -> trimesh.Trimesh | None:
     """Mesh in the Brep's own units. `deflection` is the max chord error in those units. fine_light: more triangles where
     the picture needs them (see _finer)."""
+    finer = 0.5 * deflection if fine_light else 0.0
     shape = brep_to_shape(brep)
     lost = _mesh(shape, deflection, angle, fine_light)
-    if lost:
-        # The thin roundings of a finished part need their borders read more exactly than this quick reader does it. Without
-        # this a finished file showed holes when it was opened again, although the file itself was right.
+    m = _extract(shape, finer)
+    if lost or (brep.IsSolid and m is not None and _open_length(m) > 50 * deflection):      # hairline slits do not matter
+        # The thin roundings and round tips of a finished part need their borders read more exactly than this quick reader does
+        # it. Without this a finished file showed holes and notches when it was opened again, although the file itself was right.
         try:
             from . import brepread
             exact = brepread.exact_shape(brep)[0]
             left = _mesh(exact, deflection, angle, fine_light)
-            if left < lost:
-                shape, lost = exact, left
+            x = _extract(exact, finer)
+            if x is not None and (left < lost or left == lost and (m is None or _open_length(x) < _open_length(m))):
+                m, lost = x, left
         except Exception as e:
             log.info("[tessellate] the exact reader could not help: %s", e)
     if lost:
         log.warning("[tessellate] %d of %d surfaces could not be meshed and are missing from the picture", lost, len(brep.Faces))
-    return _extract(shape, 0.5 * deflection if fine_light else 0.0)
+    return m
