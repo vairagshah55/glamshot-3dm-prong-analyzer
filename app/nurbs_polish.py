@@ -308,8 +308,39 @@ def fillet_edges(shape, vr: float, edges: list, radii=(0.10, 0.07, 0.05),
 
 
 # ------------------------------------------------------------------ Azur bore intrusion cleanup
+OPEN_STONE_R = 2.5           # mm: a stone this big usually sits open in its claws, with no drilled hole under it
+HOLE_WALL_SHARE = 0.62       # a hole under a small stone has at least this share of its wall (the two test rings: 0.73 and more)
+OPEN_WALL_SHARE = 0.9        # ... under a big one nearly all of it, or the "hole" is the space between the arms of the claws
+
+
+def _wall_share(tri: np.ndarray, r_max: float, h_lo: float, h_hi: float) -> float:
+    """Share of a hole's wall that is really there: what rays from its axis meet within r_max, in 36 directions at heights
+    0.1 mm apart. tri: the triangles around it in the hole's own axes (n, 3, 3), z along the hole."""
+    import vtk
+    from vtk.util import numpy_support as ns
+    pd, pts, cells = vtk.vtkPolyData(), vtk.vtkPoints(), vtk.vtkCellArray()
+    n = len(tri)
+    pts.SetData(ns.numpy_to_vtk(np.ascontiguousarray(tri.reshape(-1, 3), np.float64), deep=1))
+    cells.SetData(ns.numpy_to_vtkIdTypeArray(np.arange(0, 3 * n + 1, 3, dtype=np.int64), deep=1),
+                  ns.numpy_to_vtkIdTypeArray(np.arange(3 * n, dtype=np.int64), deep=1))
+    pd.SetPoints(pts)
+    pd.SetPolys(cells)
+    loc = vtk.vtkStaticCellLocator()
+    loc.SetDataSet(pd)
+    loc.BuildLocator()
+    t, sub, cell, x, w = vtk.mutable(0.0), vtk.mutable(0), vtk.mutable(0), [0.0] * 3, [0.0] * 3
+    k = max(int(round((h_hi - h_lo) / 0.1)), 2)
+    hit = 0
+    for z in h_lo + (np.arange(k) + 0.5) * (h_hi - h_lo) / k:
+        for a in (np.arange(36) + 0.5) * np.pi / 18:
+            hit += bool(loc.IntersectWithLine([0.0, 0.0, z], [r_max * np.cos(a), r_max * np.sin(a), z], 1e-7, t, x, w, sub, cell))
+    return hit / (36.0 * k)
+
+
 def detect_bores(mesh, frames) -> list[dict]:
-    """Identify open circular azur bores directly beneath each gem and flag any metal intruding inside."""
+    """Identify open circular azur bores directly beneath each gem and flag any metal intruding inside.
+    Only a hole with a wall all round counts: under a big stone in open claws the arms of the claws meet, and cutting a
+    round hole there would notch them."""
     if mesh is None or not len(mesh.faces) or not frames:
         return []
     cen = np.asarray(mesh.triangles_center, float)
@@ -375,6 +406,10 @@ def detect_bores(mesh, frames) -> list[dict]:
         h_bot = float(np.min(hs_b)) - 0.15
         intr = sel & (h <= h_top) & (h >= h_bot + 0.15) & (rad < r_inner_med - 0.020)
         has_intr = bool(intr.any() and areas[intr].sum() > 0.003)
+        beside = (rad < 1.3 * g.radius) & (h > h_bot - 0.5) & (h < 0.5)
+        box = (np.asarray(mesh.vertices, float)[np.asarray(mesh.faces)[beside]] - g.center) @ np.c_[e1, e2, n] - [0.0, 0.0, g.girdle_h]
+        if _wall_share(box, 0.85 * g.radius, h_bot + 0.15, h_top) < (OPEN_WALL_SHARE if g.radius >= OPEN_STONE_R else HOLE_WALL_SHARE):
+            continue
         min_r = float(rad[intr].min()) if has_intr else r_inner_med
         bores.append({
             "gem_idx": gi,

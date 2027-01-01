@@ -260,6 +260,20 @@ CLAW_COVER = 0.9           # a leaned claw tip ends with its middle this many ti
 CLAW_MAX_LEAN = 1.6        # and is never moved by more than this many half-widths
 
 
+def _off_the_stone(bent: trimesh.Trimesh, before: trimesh.Trimesh, gem_solid) -> trimesh.Trimesh:
+    """Take the stone out of a bent claw, except where the claw already sat in it before. The claw as it is when that fails:
+    it still holds the stone."""
+    try:
+        parts = (_to_manifold(bent) - (gem_solid - _to_manifold(before))).decompose()
+        if parts:
+            best = _from_manifold(max(parts, key=lambda m: m.volume()))
+            if best.is_watertight and best.volume > 0.5 * abs(bent.volume):
+                return best
+    except Exception:
+        pass
+    return bent
+
+
 def lean_claw(mesh: trimesh.Trimesh, frame, gem: trimesh.Trimesh, gem_solid=None):
     """Bend the cut tip of a long claw in over its stone. Such a claw holds the stone with the part that curls over the
     crown; cut lower down it is left standing beside the girdle, holding nothing. The tip is pushed towards the stone's
@@ -298,13 +312,77 @@ def lean_claw(mesh: trimesh.Trimesh, frame, gem: trimesh.Trimesh, gem_solid=None
     t = np.clip((h - (frame.girdle_h - 0.6 * H)) / (1.6 * H), 0.0, 1.0)
     bent = trimesh.Trimesh(v - np.outer(lean * t * t, u), np.asarray(mesh.faces), process=False)
     if gem_solid is not None:
-        try:
-            cut = _to_manifold(bent) - (gem_solid - _to_manifold(mesh))
-            parts = cut.decompose()
-            if parts:
-                best = _from_manifold(max(parts, key=lambda m: m.volume()))
-                if best.is_watertight and best.volume > 0.5 * abs(bent.volume):
-                    bent = best
-        except Exception:
-            pass                                                     # the bent claw as it is still holds the stone
+        bent = _off_the_stone(bent, mesh, gem_solid)
     return (bent, lean) if bent.is_watertight else (None, 0.0)
+
+
+CLAW_POINTED = 0.25        # a claw is pointed when, 0.3 half-widths under its tip, it is thinner than this share of its stem
+CLAW_POINT_IN = 1.1        # its point ends this many half-widths inside the stone's outline; hand-finished AJLRG-212: 1.1
+CLAW_MAX_CURL = 2.5        # and is never bent in by more than this many half-widths
+CLAW_POINT_WORN = 0.045    # mm that smoothing the whole ring later takes off such a point (measured on AJLRG-212)
+
+
+def claw_law(m: trimesh.Trimesh, frame, gem: trimesh.Trimesh, height: float):
+    """How a long claw that ends in a point is finished by hand: not cut off, but shortened and bent in over the stone with
+    its own taper, so that its point ends over the crown, `height` mm above the girdle. From one `height` under the girdle
+    upwards every level of the claw moves down (least at the start, most at the tip) and in towards the stone; below that
+    nothing moves. Returns (function that moves points, lean in mm), or (None, 0.0) when the claw has no point: then it has
+    to be cut (trim_and_polish) and bent (lean_claw)."""
+    n = np.asarray(frame.normal, float)
+    c = np.asarray(frame.center, float) + n * frame.girdle_h
+    h = (m.vertices - c) @ n
+    top = float(h.max())
+    if height < 0.1 or top < height + 0.1 or h.min() > -height:
+        return None, 0.0
+    tip = m.vertices[h > top - 0.02].mean(0) - c
+    u = tip - n * float(tip @ n)
+    r_tip = float(np.linalg.norm(u))
+    if r_tip < 1e-6:
+        return None, 0.0
+    u /= r_tip
+    w = np.cross(n, u)
+
+    def area(z):                                                      # of the claw's cross section at height z, and its half-width
+        s = m.section(plane_origin=c + n * z, plane_normal=n)
+        if s is None:
+            return 0.0, 0.0
+        q = (s.vertices - c) @ np.c_[u, w]
+        return float(np.ptp(q[:, 0]) * np.ptp(q[:, 1])), 0.25 * float(np.ptp(q[:, 0]) + np.ptp(q[:, 1]))
+
+    stem, a = area(0.0)
+    if stem <= 0 or area(top - 0.3 * a)[0] > CLAW_POINTED * stem:
+        return None, 0.0                                              # round or flat on top: nothing to keep
+    g = np.asarray(gem.vertices, float) - c
+    beside = np.abs(g @ w) <= max(a, 0.25 * frame.radius)
+    if not beside.any():
+        return None, 0.0
+    lean = max(r_tip - (float((g[beside] @ u).max()) - CLAW_POINT_IN * a), 0.0)
+    if lean > CLAW_MAX_CURL * a:
+        return None, 0.0
+    long, short = top + height, 2.0 * height                          # the stretch that changes, before and after
+    end = min(0.25, 0.6 * short / long)                               # how much of its steepness the very tip keeps
+    p = (1.0 - end) / (short / long - end) - 1.0
+
+    def law(points):
+        v = np.asarray(points, float)
+        h = (v - c) @ n
+        z = np.clip((h + height) / long, 0.0, 1.0)
+        new = long * (end * z + (1.0 - end) * (1.0 - (1.0 - z) ** (p + 1.0)) / (p + 1.0))
+        move = np.where(h > -height, new - height - h, 0.0)
+        return v + np.outer(move, n) - np.outer(lean * np.clip(new / short, 0.0, 1.0) ** 2.5, u)
+
+    law.level = lambda points: (np.asarray(points, float) - c) @ n + height      # above 0: this point moves
+    return law, lean
+
+
+def curl_claw(mesh: trimesh.Trimesh, frame, gem: trimesh.Trimesh, height: float, gem_solid=None, edge: float = 0.06):
+    """A long pointed claw finished as in claw_law. Returns (mesh, lean in mm), or (None, 0.0) when the claw has no point."""
+    m = _prepare(mesh)
+    law, lean = claw_law(m, frame, gem, height)
+    if law is None:
+        return None, 0.0
+    v, f = refine_local(np.asarray(m.vertices, float), np.asarray(m.faces), edge, law.level(m.vertices) > -edge)
+    bent = trimesh.Trimesh(law(v), f, process=False)
+    if gem_solid is not None:
+        bent = _off_the_stone(bent, m, gem_solid)
+    return (bent, lean) if bent.is_watertight and bent.volume > 0 else (None, 0.0)

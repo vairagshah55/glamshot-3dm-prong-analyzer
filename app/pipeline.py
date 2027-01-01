@@ -256,8 +256,13 @@ def process(input_path: str, output_path: str, prong_height_mm: float,
                     try:                           # a long claw cut short stands beside its stone: bend the tip in over it
                         si = max(h0["idxs"], key=lambda i: frames[i].radius)
                         if float(plane[1] @ frames[si].normal) > 0.999:
-                            gf = gem_fit.setdefault(si, _GemFit(frame_parts[si]))
-                            bent, lean = trimmer.lean_claw(replacements[key], frames[si], frame_parts[si].mesh, gf.solid())
+                            gf, stone = gem_fit.setdefault(si, _GemFit(frame_parts[si])), frame_parts[si].mesh
+                            high = float((plane[0] - frames[si].center) @ frames[si].normal) - frames[si].girdle_h
+                            worn = trimmer.CLAW_POINT_WORN if do_smooth else 0.0
+                            bent, lean = trimmer.curl_claw(pp.mesh, frames[si], stone, high + worn, gf.solid())      # keeps its own point
+                            entry["claw_point_kept"] = bent is not None
+                            if bent is None:
+                                bent, lean = trimmer.lean_claw(replacements[key], frames[si], stone, gf.solid())
                             if bent is not None:
                                 replacements[key] = bent
                                 entry["claw_lean_mm"] = round(lean, 3)
