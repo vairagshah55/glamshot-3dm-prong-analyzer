@@ -351,7 +351,7 @@ def fine_meshes(path: str, model, parts: list, scale: float) -> dict:
     return out
 
 
-CACHE_VERSION = 3            # bump when tessellation/classification-relevant meshing changes
+CACHE_VERSION = 4            # bump when tessellation/classification-relevant meshing changes
 CACHE_DIR = os.environ.get("PRONG_CACHE_DIR", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".cache"))
 
 

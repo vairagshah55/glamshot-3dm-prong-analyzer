@@ -348,10 +348,8 @@ def _extract(shape, finer: float = 0.0) -> trimesh.Trimesh | None:
     return shading.attach(m, np.concatenate(dirs)[good])
 
 
-def tessellate(brep: rhino3dm.Brep, deflection: float = 0.01, angle: float = 0.3, fine_light: bool = False) -> trimesh.Trimesh | None:
-    """Mesh in the Brep's own units. `deflection` is the max chord error in those units. fine_light: more triangles where
-    the picture needs them (see _finer)."""
-    shape = brep_to_shape(brep)
+def _mesh(shape, deflection: float, angle: float, fine_light: bool) -> int:
+    """Triangles for every surface of the shape. Returns how many surfaces are left without."""
     if fine_light:                                                  # few triangles inside at first; _finer adds them where needed
         q = IMeshTools_Parameters()
         q.Deflection, q.Angle, q.InParallel = deflection, angle, True
@@ -359,7 +357,25 @@ def tessellate(brep: rhino3dm.Brep, deflection: float = 0.01, angle: float = 0.3
         BRepMesh_IncrementalMesh(shape, q)
     else:
         BRepMesh_IncrementalMesh(shape, deflection, False, angle, True)
-    lost = _fill_lost(shape, deflection, angle)
+    return _fill_lost(shape, deflection, angle)
+
+
+def tessellate(brep: rhino3dm.Brep, deflection: float = 0.01, angle: float = 0.3, fine_light: bool = False) -> trimesh.Trimesh | None:
+    """Mesh in the Brep's own units. `deflection` is the max chord error in those units. fine_light: more triangles where
+    the picture needs them (see _finer)."""
+    shape = brep_to_shape(brep)
+    lost = _mesh(shape, deflection, angle, fine_light)
+    if lost:
+        # The thin roundings of a finished part need their borders read more exactly than this quick reader does it. Without
+        # this a finished file showed holes when it was opened again, although the file itself was right.
+        try:
+            from . import brepread
+            exact = brepread.exact_shape(brep)[0]
+            left = _mesh(exact, deflection, angle, fine_light)
+            if left < lost:
+                shape, lost = exact, left
+        except Exception as e:
+            log.info("[tessellate] the exact reader could not help: %s", e)
     if lost:
         log.warning("[tessellate] %d of %d surfaces could not be meshed and are missing from the picture", lost, len(brep.Faces))
     return _extract(shape, 0.5 * deflection if fine_light else 0.0)

@@ -142,3 +142,29 @@ def test_only_finished_metal_gets_the_finer_picture(tmp_path):
     ball = saved(rhino3dm.Sphere(rhino3dm.Point3d(0, 0, 0), 1.0).ToBrep())
     assert not parser._fitted(many(ball, 25))
     assert not parser._fitted(type("Brep", (), {"Faces": dense * 25 + ball})())
+
+
+def test_a_part_the_quick_reader_gets_wrong_is_read_exactly(monkeypatch, caplog):
+    """Regression: a finished multi-solid file (thin roundings along every edge) showed holes, some as large as half a band,
+    when it was opened again. The file was right; the quick reader's borders did not fit the surfaces well enough."""
+    import rhino3dm
+    from OCP.BRep import BRep_Builder
+    from OCP.TopoDS import TopoDS_Compound
+    box = rhino3dm.Brep.CreateFromBox(rhino3dm.Box(rhino3dm.BoundingBox(rhino3dm.Point3d(0, 0, 0), rhino3dm.Point3d(1, 2, 3))))
+    sides = _faces(_box())[:5]
+
+    def quick(brep):                      # a surface that cannot be meshed, as the quick reader makes them now and then
+        from OCP.TopoDS import TopoDS_Face
+        from OCP.Geom import Geom_Plane
+        from OCP.gp import gp_Pnt, gp_Dir
+        c, bb, bare = TopoDS_Compound(), BRep_Builder(), TopoDS_Face()
+        bb.MakeCompound(c)
+        bb.MakeFace(bare, Geom_Plane(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1)), 1e-7)
+        for f in sides + [bare]:
+            bb.Add(c, f)
+        return c
+
+    monkeypatch.setattr(tessellate, "brep_to_shape", quick)
+    m = tessellate.tessellate(box)
+    assert m.is_watertight and m.volume == pytest.approx(6.0), (m.is_watertight, m.volume)
+    assert "missing from the picture" not in caplog.text
