@@ -9,6 +9,7 @@ Trimmed faces have no such limit. So:
 """
 from __future__ import annotations
 
+import copy
 import heapq
 from concurrent.futures import ThreadPoolExecutor
 
@@ -1081,19 +1082,19 @@ class _Seams:
             ln = np.linalg.norm(d, axis=1)
             if ((d[1:] * d[:-1]).sum(1) < 0.2 * ln[1:] * ln[:-1]).any():
                 out.add(i)
-        for ch in self.charts:
-            ends = []
-            for i in ch.line_uv:
-                uv = ch.puv[np.searchsorted(ch.pid, self.curves[i]["pid"])]
-                x = self.curves[i]["x"]
-                z = make_interp_spline(x, uv, k=3)(_between(x, 5)) @ np.array([1, 1j])
-                ends.append((z[:-1], z[1:]))
-            p, r = (np.concatenate(a) for a in zip(*ends))
-            if _crosses(p, r):
-                owner = np.concatenate([np.full(len(a), i) for i, (a, _) in zip(ch.line_uv, ends)])
-                hit = _crosses(p, r, which=True)
-                out |= set(owner[hit].tolist())
-        return out
+        return out.union(*(self._crossing(ch) for ch in self.charts))
+
+    def _crossing(self, ch) -> set:
+        """Curves that cross another one (or themselves) in the flat picture of this surface."""
+        ends = []
+        for i in ch.line_uv:
+            uv = ch.puv[np.searchsorted(ch.pid, self.curves[i]["pid"])]
+            x = self.curves[i]["x"]
+            z = make_interp_spline(x, uv, k=3)(_between(x, 5)) @ np.array([1, 1j])
+            ends.append((z[:-1], z[1:]))
+        p, r = (np.concatenate(a) for a in zip(*ends))
+        hit = _crosses(p, r, which=True)
+        return set(np.concatenate([np.full(len(a), i) for i, (a, _) in zip(ch.line_uv, ends)])[hit].tolist())
 
     def untangle(self, rounds: int = 12) -> int:
         """Even out tangled curves until none is left. Returns how many could not be fixed."""
@@ -1185,21 +1186,35 @@ def fit_brep(V: np.ndarray, F: np.ndarray, limit: float = 3.0, tol: float = 0.00
     when known (otherwise estimated from the triangles)."""
     V, F = np.asarray(V, float), np.asarray(F, np.int64)
     planner = _Planner(V, F, limit, spacing, N)
+    best = None
     with ThreadPoolExecutor(workers) as ex:
-        for attempt in range(5):
-            curves, nodes, charts = planner.plan(ex)
-            list(ex.map(lambda c: c.fit(tol), charts))
-            weak = [k for k, c in enumerate(charts) if len(c.P) > 400 and not c.sound()]
-            if not weak or attempt == 4:
+        for again in range(3):
+            for attempt in range(5):
+                curves, nodes, charts = planner.plan(ex)
+                list(ex.map(lambda c: c.fit(tol), charts))
+                weak = [k for k, c in enumerate(charts) if len(c.P) > 400 and not c.sound()]
+                if not weak or attempt == 4:
+                    break
+                log.info("[surface-fit] %d surface(s) do not follow the shape closely enough: splitting them", len(weak))
+                planner.split(weak)
+            seams = _Seams(curves, nodes, charts, planner.shape)
+            seams.meet(0)
+            seams = seams.refine(rounds=2)
+            tangled = seams.untangle()
+            for c, g in zip(curves, seams.true_gap()):              # what is written, and reported, is the gap all along
+                c["gap"] = float(g.max())
+            if best is None or tangled < best[0]:                   # the planner uses its surfaces again: keep them as they are now
+                best = tangled, curves, nodes, [copy.copy(c) for c in charts]
+                for c in best[3]:
+                    c.line_uv = dict(c.line_uv)
+            twisted = [k for k, c in enumerate(charts) if seams._crossing(c)]
+            if not tangled or not twisted or again == 2:
                 break
-            log.info("[surface-fit] %d surface(s) do not follow the shape closely enough: splitting them", len(weak))
-            planner.split(weak)
-    seams = _Seams(curves, nodes, charts, planner.shape)
-    seams.meet(0)
-    seams = seams.refine(rounds=2)
-    tangled = seams.untangle()
-    for c, g in zip(curves, seams.true_gap()):                      # what is written, and reported, is the gap all along
-        c["gap"] = float(g.max())
+            # Borders that still cross mean that a surface is bad in one of its corners. Valid for Rhino, but other programs
+            # cannot fill such a surface and cuts there can fail. Halves of it fit better.
+            log.info("[surface-fit] borders of %d surface(s) cross each other: splitting them", len(twisted))
+            planner.split(twisted)
+    tangled, curves, nodes, charts = best
     log.info("[surface-fit] seams joined, largest gap %.4f mm, %d tangled", max(c["gap"] for c in curves), tangled)
     angles = []
     for i, c in enumerate(curves):

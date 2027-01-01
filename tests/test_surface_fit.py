@@ -239,3 +239,28 @@ def test_a_seam_that_loops_back_is_still_smoothed():
     seams.meet(0)
     assert seams.tangled() == {0}
     assert seams.untangle() == 0 and not seams.tangled()
+
+
+def test_a_surface_whose_borders_cross_is_cut_in_two_and_fitted_again(monkeypatch):
+    """Regression: on the second test ring two borders of one surface crossed beside their shared corner. The file was valid,
+    but another CAD program could not fill that surface. The better of the tries is written, never a worse one."""
+    V, q = torus(60, 24, 1.6, 0.4)
+    real, seen = sf._Seams.untangle, []
+
+    def first_try_is_bad(self, rounds=12):
+        seen.append(len(self.charts))
+        return real(self, rounds) if len(seen) > 1 else 2
+    monkeypatch.setattr(sf._Seams, "untangle", first_try_is_bad)
+    monkeypatch.setattr(sf._Seams, "_crossing", lambda self, ch: {0} if ch is self.charts[0] and len(seen) < 2 else set())
+    brep, info = sf.fit_brep(V, tris(q))
+    assert seen == [seen[0], seen[0] + 1]
+    assert info["tangled"] == 0 and info["faces"] == len(brep.Faces) == seen[0] + 1
+    assert brep.IsValid and brep.IsSolid and info["m2n"].max() < 0.02
+
+    n = seen[0]
+    seen.clear()                                          # every further try is worse: the first one is written
+    monkeypatch.setattr(sf._Seams, "untangle", lambda self, rounds=12: seen.append(len(self.charts)) or len(seen) + 1)
+    monkeypatch.setattr(sf._Seams, "_crossing", lambda self, ch: {0} if ch is self.charts[0] else set())
+    brep, info = sf.fit_brep(V, tris(q))
+    assert len(seen) == 3 and info["tangled"] == 2 and info["faces"] == len(brep.Faces) == n
+    assert brep.IsValid and brep.IsSolid and info["m2n"].max() < 0.02
