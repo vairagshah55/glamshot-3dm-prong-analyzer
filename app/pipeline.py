@@ -477,7 +477,14 @@ def process(input_path: str, output_path: str, prong_height_mm: float,
             do_soften = nb_blend if soften_edges is None else bool(soften_edges)
             log.info("[pipeline] 7/7 starting NURBS pipeline (blend=%s merge_all=%s bores=%s retainers=%s soften=%s step=%s)",
                      nb_blend, bool(nb_blend), do_bores, do_retainers, do_soften, bool(nurbs_path))
-            report["nurbs"] = nurbs.export_step(model_nurbs, scale, parts, planes, tip_roundness, nurbs_path,
+            own = None
+            if multi_solid and nurbs3dm_path and mode == "above_girdle" and finish == "dome" and not gem_x:
+                try:                             # every part finished by itself: edges, seats and small prongs too, not only cut prongs
+                    from . import multisolid
+                    own = multisolid.for_main_page(input_path, nurbs3dm_path, prong_height_mm, layer_heights, cut_seats, drop_curves, removed, xform)
+                except Exception as e:
+                    log.exception("[pipeline] multi-solid finishing failed, the prongs are only cut: %s", e)
+            report["nurbs"] = own or nurbs.export_step(model_nurbs, scale, parts, planes, tip_roundness, nurbs_path,
                                                 removed=set(removed), gem_xforms=gem_x, xform=xform, mesh_only=only_mesh,
                                                 input_path=input_path, extend_planes=ext_planes, bead_specs=bead_specs,
                                                 # blend merges ALL closed metal (prongs + collets + struts + shanks) with

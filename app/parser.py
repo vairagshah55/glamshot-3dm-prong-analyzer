@@ -19,6 +19,7 @@ GEM_KW = ("gem", "diamond", "stone", "round", "princess", "oval", "emerald", "pe
 PRONG_KW = ("prong", "claw", "bead", "setting", "head", "tab")
 NOT_GEM_KW = ("metal", "shank", "band", "ring", "bezel", "prong", "claw", "gold", "silver", "platinum")
 NOT_PRONG_KW = ("bezel", "shank", "band", "gem", "diamond", "stone")
+HOLDS_STONES = (r"stone (holder|row)", r"\bcollet", r"\brow\b")      # metal that carries stones, as named in the multi-solid file: no stone, no prong
 
 _MM_PER_UNIT = {
     "Millimeters": 1.0, "Centimeters": 10.0, "Decimeters": 100.0, "Meters": 1000.0,
@@ -505,7 +506,7 @@ def classify(parts: list[Part]) -> None:
         label = f"{p.layer} {p.name}"
         if p.mesh is None or p.kind == "HIDDEN":
             continue
-        if _has(label, GEM_KW) and not _has(label, PRONG_KW):
+        if _has(label, GEM_KW) and not _has(label, PRONG_KW) and not _has(p.name or "", HOLDS_STONES):
             p.kind = "GEM"
         elif _has(label, PRONG_KW):
             p.kind = "PRONG"
@@ -517,7 +518,7 @@ def classify(parts: list[Part]) -> None:
     gems = [p for p in parts if p.kind == "GEM"]
     frames: dict = {}
     for p in parts:
-        if p.kind != "STATIC" or p.mesh is None or not gems or _has(f"{p.layer} {p.name}", NOT_PRONG_KW):
+        if p.kind != "STATIC" or p.mesh is None or not gems or _has(f"{p.layer} {p.name}", NOT_PRONG_KW) or _has(p.name or "", HOLDS_STONES):
             continue
         ext = np.sort(_pca_extents(p.mesh))
         if ext[2] / max(ext[0], 1e-6) < 2.0:                      # not elongated

@@ -252,7 +252,10 @@ def _part_job(folder: str, d: dict, best):
     last = best.last()
     if last is None and d["role"] == "prong" and d.get("plane"):
         try:
-            s, note["tip"] = solids.shorten(s, solids.closed_mesh(s, 0.01, 0.2), *d["plane"])
+            if d.get("claw"):
+                s, note["tip"] = _bend_claw(w, s, *d["claw"])
+            if s is raw:
+                s, note["tip"] = solids.shorten(s, solids.closed_mesh(s, 0.01, 0.2), *d["plane"])
         except Exception as e:
             note["tip"] = "kept"
             log.warning("[multisolid] prong %s not lowered: %s", i, e)
@@ -290,6 +293,21 @@ def _end(w: _Work, i: int, s, note: dict, best):
     note["same"] = note["same"] and not note.get("seats")
     w.show(f"n{i}", s)
     best(s, note, final=True)
+
+
+def _bend_claw(w: _Work, s, k: int, height: float):
+    """A long pointed claw is not cut: it is shortened and bent in over stone k with its own point (trimmer.claw_law).
+    Returns (shape, "bent"), or (s, "kept") when that does not work: then it is cut like any other prong."""
+    from . import solids, trimmer
+    f = w.info["frames"][k]
+    frame = ge.GemFrame(np.asarray(f["c"]), np.asarray(f["n"]), f["table_h"], f["girdle_h"], f["r"])
+    try:
+        law, _ = trimmer.claw_law(solids.closed_mesh(s, 0.004, 0.1), frame, w.mesh(w.info["stones_in_order"][k]), height)
+        if law is not None:
+            return solids.bend(s, law)[0], "bent"
+    except Exception as e:
+        log.info("[multisolid] claw not bent: %s", e)
+    return s, "kept"
 
 
 def _hole(w: _Work, k: int, holder: int):
@@ -579,7 +597,7 @@ def _prepare(path, parts, scale, plan, folder, cut_seats: bool = True) -> dict:
         np.savez(os.path.join(folder, f"m{i}.npz"), v=np.asarray(p.mesh.vertices), f=np.asarray(p.mesh.faces, np.int64))
     info = {"path": os.path.abspath(path), "scale": scale, "cut_seats": bool(cut_seats),
             "metal": {str(i): p.mesh.bounds.tolist() for i, p in metal.items()},
-            "stones": {str(g.index): g.mesh.bounds.tolist() for g in gems},
+            "stones": {str(g.index): g.mesh.bounds.tolist() for g in gems}, "stones_in_order": [g.index for g in gems],
             "frames": [{"c": f.center.tolist(), "n": f.normal.tolist(), "girdle_h": f.girdle_h, "table_h": f.table_h, "r": f.radius} for f in frames],
             "plan": [{"i": p["i"], "edge_mm": p["edge_mm"]} for p in plan["parts"]],
             "holders": [[p["i"], p["stones"][0]] for p in plan["parts"] if p["role"] == "holder"]}
@@ -592,6 +610,7 @@ def _tasks(folder, plan, parts, info) -> list:
     gems, frames = stone_frames(parts)
     heights = [float(plan["stones"].get(g.layer or "", {}).get("height", 0.35)) for g in gems]
     holders = tuple(p["i"] for p in plan["parts"] if p["role"] == "holder")
+    claws = {p.index for p in parts if p.claw}
     out = []
     for p in plan["parts"]:
         d = dict(p)
@@ -601,6 +620,9 @@ def _tasks(folder, plan, parts, info) -> list:
             hs = [p["height_mm"]] * len(gems) if p.get("height_mm") is not None else heights
             o, n = ge.choose_plane(frames, p["stones"], hs, "above_girdle")
             d["plane"] = [np.asarray(o).tolist(), np.asarray(n).tolist()]
+            if p["i"] in claws and p["stones"]:
+                k = max(p["stones"], key=lambda j: frames[j].radius)
+                d["claw"] = [int(k), float(hs[k])]
         if p["role"] == "row":
             order = _row_order([info["frames"][k] for k in p["stones"]])
             if order is not None:
@@ -621,10 +643,12 @@ def _tasks(folder, plan, parts, info) -> list:
 
 
 NAMES = {"prong": "Prong", "holder": "Stone holder", "row": "Stone row", "band": "Band", "strut": "Connector"}
+FILE_NAMES = {**NAMES, "holder": "Collet", "row": "Row"}         # for parts without a name: no word that other programs (or this one) read as a stone
 
 
-def write(src: str, dst: str, shapes: dict, scale: float, names: dict | None = None, lay_flat: bool = False, drop=(), points=None) -> dict:
-    """The original file with the finished parts in place of the old ones: shapes {object index: solid in mm}."""
+def write(src: str, dst: str, shapes: dict, scale: float, names: dict | None = None, lay_flat: bool = False, drop=(), points=None, turn=None) -> dict:
+    """The original file with the finished parts in place of the old ones: shapes {object index: solid in mm}. turn: a matrix
+    that is already known for laying the ring flat (the one of the smooth mesh, so that both files lie the same way)."""
     from . import brep3dm, extend
     from .exporter import _rh_xform
     model = rhino3dm.File3dm.Read(src)
@@ -652,9 +676,10 @@ def write(src: str, dst: str, shapes: dict, scale: float, names: dict | None = N
         raise IOError("could not replace the original objects")
     for b, at, _ in new:
         model.Objects.AddBrep(b, at)
-    T = None
-    if lay_flat and points is not None:
+    T = None if turn is None else np.asarray(turn, float)
+    if T is None and lay_flat and points is not None:
         T = extend.lay_flat_matrix(points)
+    if T is not None:
         t = _rh_xform(T, scale)
         for k in range(len(model.Objects)):
             ob = model.Objects[k]
@@ -668,9 +693,10 @@ def write(src: str, dst: str, shapes: dict, scale: float, names: dict | None = N
 
 
 def make(path: str, dst: str, plan: dict | None = None, lay_flat: bool = False, drop_curves: bool = False, cut_seats: bool = True, workers: int | None = None,
-         progress=None, keep_folder: str | None = None, version: int = 5) -> dict:
+         progress=None, keep_folder: str | None = None, version: int = 5, remove=(), turn=None) -> dict:
     """The whole job: read, finish every part, write `dst`. Returns a report; the meshes for the 3D view are in
-    report["view"] ({part index: (before, after)}), the finished solids in report["shapes"]."""
+    report["view"] ({part index: (before, after)}), the finished solids in report["shapes"]. remove: objects to leave out of
+    the file. turn: see write()."""
     from . import jobs, parser, solids
     from .rhino_version import resave
     t0 = time.time()
@@ -679,6 +705,8 @@ def make(path: str, dst: str, plan: dict | None = None, lay_flat: bool = False, 
     model, parts, scale = parser.load(path)
     base = suggest_plan(model, parts)
     plan = clean_plan(plan, base) if plan else base
+    gone = {int(i) for i in remove}
+    plan["parts"] = [p for p in plan["parts"] if p["i"] not in gone]
     folder = keep_folder or tempfile.mkdtemp(prefix="multisolid_")
     try:
         info = _prepare(path, parts, scale, plan, folder, cut_seats)
@@ -719,11 +747,11 @@ def make(path: str, dst: str, plan: dict | None = None, lay_flat: bool = False, 
         count, names = {}, {}
         for p in plan["parts"]:
             count[p["role"]] = count.get(p["role"], 0) + 1
-            names[p["i"]] = f"{NAMES.get(p['role'], 'Part')} {count[p['role']]}"
+            names[p["i"]] = f"{FILE_NAMES.get(p['role'], 'Part')} {count[p['role']]}"
         metal = [p for p in parts if p.kind in ("PRONG", "STATIC") and p.mesh is not None]
         curves = [k for k in range(len(model.Objects)) if isinstance(model.Objects[k].Geometry, rhino3dm.Curve)
                   and not model.Objects[k].Attributes.IsInstanceDefinitionObject] if drop_curves else []
-        w = write(path, dst, shapes, scale, names, lay_flat, curves, np.vstack([p.mesh.vertices for p in metal]) if metal else None)
+        w = write(path, dst, shapes, scale, names, lay_flat, curves + sorted(gone - set(curves)), np.vstack([p.mesh.vertices for p in metal]) if metal else None, turn)
         problems = resave(dst, version) if version != 7 else []
         view = {}
         for p in plan["parts"]:
@@ -741,7 +769,7 @@ def make(path: str, dst: str, plan: dict | None = None, lay_flat: bool = False, 
             next(q for q in lines if q["i"] == i).update(state="kept", problem="could not be written")
         done = [q for q in lines if q["i"] in shapes]
         rep = {"plan": plan, "parts": lines, "solids": len(lines), "finished": len(done), "kept": [q["i"] for q in lines if q["state"] == "kept"],
-               "prongs_lowered": sum(q.get("tip") in ("ball", "rounded", "flat") for q in lines),
+               "prongs_lowered": sum(q.get("tip") in ("ball", "rounded", "flat", "bent") for q in lines),
                "seats": sum(q.get("seats", 0) for q in done), "seats_left": sum(q.get("seats_left", 0) for q in done),
                "rounded_mm": round(sum(q.get("rounded_mm", 0) for q in done), 1), "sharp_mm": round(sum(q.get("sharp_mm", 0) for q in lines), 1),
                "faces": w["faces"], "xform": w["xform"], "rhino": {"version": version, "problems": problems},
@@ -752,3 +780,19 @@ def make(path: str, dst: str, plan: dict | None = None, lay_flat: bool = False, 
     finally:
         if keep_folder is None:
             shutil.rmtree(folder, ignore_errors=True)
+
+
+def for_main_page(src: str, dst: str, height: float, layer_heights: dict | None = None, cut_seats: bool = True, drop_curves: bool = False, remove=(), turn=None) -> dict:
+    """The file behind the tick box "Multi-solid" of the main page: the work of the page /multi with the suggested plan and the
+    prong heights typed on the main page. Returns what that page shows about it (report["nurbs"])."""
+    from . import parser
+    from .preview import quick_check
+    _, parts, _ = parser.load(src)
+    stones = {g.layer or "": {"height": float((layer_heights or {}).get(g.layer, height))} for g in parts if g.kind == "GEM"}
+    r = make(src, dst, {"stones": stones}, drop_curves=drop_curves, cut_seats=cut_seats, version=7, remove=remove, turn=turn)
+    c = quick_check(dst)
+    return {"engine": "multisolid", "separate": True, "step": False, "solids": c["metal_solids"], "open": c["open"], "domed": r["prongs_lowered"], "flat": 0,
+            "extended": 0, "beads": 0, "rim_edges": 0, "joined": None, "failed": r["kept"], "invalid": [], "mesh_only": [],
+            "finished": r["finished"], "rounded_mm": r["rounded_mm"], "sharp_mm": r["sharp_mm"], "seats": sum(1 for q in r["parts"] if q.get("seats")),
+            "seconds": r["seconds"], "brep3dm": {"objects": c["metal_solids"] + c["metal_other"], "faces": r["faces"], "solid": c["metal_solids"], "open": [],
+                                                  "invalid": [], "failed": []}}

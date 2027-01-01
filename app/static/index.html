@@ -295,7 +295,7 @@ button:focus-visible{outline:2px solid var(--gold-500);outline-offset:2px}
 <label class="opt"><input type="checkbox" name="drop_curves" value="true"> Remove loose curves</label>
 <label class="opt"><input type="checkbox" name="drop_loose" value="true"> Remove loose pieces (not attached to the ring)</label>
 <label class="opt"><input type="checkbox" name="drop_thin_strands" value="true"> Remove ultra-thin strands / hair wires (&lt; 0.10 mm)</label>
-<label class="opt"><input type="checkbox" name="multi_solid" value="true" title="Adds a second NURBS file in which every prong, collet, shank and stone is its own closed solid polysurface, on its original layer. Nothing is fused, whatever Merge &amp; polish is set to."> Multi-solid NURBS polysurface file (every part a separate closed solid)</label>
+<label class="opt"><input type="checkbox" name="multi_solid" value="true" title="Adds a second NURBS file in which every prong, collet, shank and stone is its own closed solid polysurface, on its original layer: prongs shortened, sharp edges softened, stone seats cut. Nothing is fused. Takes about 5 minutes more. To decide part by part, use the Multi-solid page (link at the top right)."> Multi-solid NURBS polysurface file (every part a separate closed solid, finished by itself)</label>
 <label class="opt"><input type="checkbox" name="nurbs" value="true"> Also run legacy exact-CAD NURBS (slow, OpenCascade)</label>
 <div id="rmBox" class="opt" style="display:none"></div>
 <input type="hidden" name="remove" id="rmList">
@@ -1107,7 +1107,7 @@ $("f").onsubmit = async e => {
     endLoad();
     MESH_ITEMS = [...items.values()]; JOB = j.job; SRC = "mesh"; resetNurbs(!!(j.report.nurbs && !j.report.nurbs.error && j.report.nurbs.brep3dm));
     $("dl").href = "/api/download/"+j.job; $("dl").style.display="block";
-    if (j.report.nurbs && !j.report.nurbs.error) { $("dlStep").href = "/api/download-step/"+j.job; $("dlStep").style.display="block"; }
+    if (j.report.nurbs && !j.report.nurbs.error && j.report.nurbs.step !== false) { $("dlStep").href = "/api/download-step/"+j.job; $("dlStep").style.display="block"; }
     const v2 = show("v2", MESH_ITEMS, false);
     syncCameras(views.v1, v2);
     if ($("hlTrim").checked) highlight(picked);
@@ -1141,6 +1141,8 @@ $("f").onsubmit = async e => {
     }
     const nb = rep.nurbs;
     if (nb && nb.error) extra += `NURBS file could not be written: ${nb.error}\n`;
+    else if (nb && nb.engine === "multisolid") extra += `Multi-solid file: ${nb.brep3dm.solid} separate closed metal solids, ${nb.finished} of them finished: ${nb.domed} prong(s) lowered, ${nb.rounded_mm} mm of sharp edge rounded, stone seats cut in ${nb.seats} part(s)`
+      + (nb.failed.length ? `; ${nb.failed.length} left as they were (${nb.failed.map(i => "#"+i).join(", ")})` : "") + ".\n";
     else if (nb) extra += `NURBS file: ${nb.solids} closed polysurface(s)` + (nb.open ? `, ${nb.open} open` : "") + `; ${nb.domed} prong(s) domed, ${nb.flat} cut flat`
       + (nb.extended ? `, ${nb.extended} prong(s) extended` : "") + (nb.beads || nb.rim_edges ? `, bead tops rounded (${nb.beads} domes, ${nb.rim_edges} rim edges)` : "")
       + (nb.joined && nb.joined.parts ? `, ${nb.joined.parts} metal parts fused into ${nb.joined.solids} solid(s)` + ((nb.joined.filleted || nb.joined.chamfered) ? ` (${nb.joined.filleted||0} filleted, ${nb.joined.chamfered||0} chamfered, ${nb.joined.sharp||0} sharp)` : "") : "")

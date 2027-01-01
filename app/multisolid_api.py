@@ -13,7 +13,7 @@ import numpy as np
 from fastapi import APIRouter, Body, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, Response
 
-from . import multisolid, parser, planner
+from . import multisolid, parser, planner, shading
 from .logging_setup import get_logger
 from .preview import _b64, from_parts
 
@@ -111,8 +111,8 @@ def _work(job: str, j: dict, plan: dict, opt: dict):
 
 
 def _view(view: dict) -> dict:
-    """Before / after meshes with the surfaces' own normals."""
-    pack = lambda m: None if m is None else {"v": _b64(np.asarray(m[0], np.float32)), "f": _b64(np.asarray(m[1], np.uint32)), "n": _b64(np.asarray(m[2], np.float32))}
+    """Before / after meshes with the surfaces' own normals, packed as in app/preview.py: the page reads both the same way."""
+    pack = lambda m: None if m is None else {"v": _b64(np.asarray(m[0], np.float32)), "f": _b64(np.asarray(m[1], np.uint32)), "n": _b64(shading.pack(np.asarray(m[2])))}
     return {str(i): {"before": pack(a), "after": pack(b)} for i, (a, b) in view.items() if a is not None or b is not None}
 
 

@@ -489,8 +489,13 @@ def test_open_part_is_written_open_and_reported(tmp_path):
     assert not g.IsSolid
 
 
-def test_multi_solid_option_keeps_every_part_separate_even_with_blend(tmp_path):
-    """multi_solid writes each part as its own closed solid although Merge & polish (blend) is on."""
+@pytest.mark.parametrize("engine_works", [True, False])
+def test_multi_solid_option_keeps_every_part_separate_even_with_blend(tmp_path, monkeypatch, engine_works):
+    """multi_solid writes each part as its own closed solid although Merge & polish (blend) is on. Each part is finished as on
+    the page /multi; should that fail, the prongs are at least cut and the file is still made."""
+    from app import multisolid
+    if not engine_works:
+        monkeypatch.setattr(multisolid, "make", lambda *a, **k: 1 / 0)
     from tests.test_pipeline import _brep_prongs_file
     src = str(tmp_path / "in.3dm")
     _brep_prongs_file(src, top=2.6)
@@ -508,6 +513,7 @@ def test_multi_solid_option_keeps_every_part_separate_even_with_blend(tmp_path):
     j = res.json()
     nb = j["report"]["nurbs"]
     assert nb["separate"] and not nb["joined"], nb
+    assert (nb.get("engine") == "multisolid") == engine_works and (not engine_works or (nb["domed"] == 4 and nb["rounded_mm"] > 1)), nb
     assert nb["brep3dm"]["objects"] == 5 and nb["brep3dm"]["solid"] == 5 and nb["brep3dm"]["open"] == [], nb
     dl = TestClient(app).get("/api/download-nurbs/" + j["job"])
     assert dl.status_code == 200 and "trimmed_multi_solid_nurbs" in dl.headers.get("content-disposition", "")

@@ -1497,3 +1497,129 @@ def shorten(solid, mesh, origin, normal):
         if s is not flat and 0.4 * volume(flat) < volume(s) < volume(flat):
             return s, "ball" if k >= 0.9 else "rounded"
     return flat, "flat"
+
+
+# ------------------------------------------------------------------ long claws: bent, not cut
+BEND_TOL_MM = 0.008                     # a bent surface follows the wanted shape this closely
+
+
+def _poles(surf) -> np.ndarray:
+    return np.array([[(lambda p: (p.X(), p.Y(), p.Z()))(surf.Pole(i + 1, j + 1)) for j in range(surf.NbVPoles())] for i in range(surf.NbUPoles())])
+
+
+def _bend_surface(surf, law):
+    """(the B-spline surface with its control points moved so that it takes the shape law(points), largest distance from that
+    shape). Where it does not follow closely enough with the control points it has, more are put in first, which alone
+    changes nothing about a surface."""
+    start = surf.Copy()
+    knots = lambda f, n: [f(i + 1) for i in range(n)]
+    grid = [np.unique(np.concatenate([np.linspace(k[0], k[-1], 65)] + [np.linspace(a, b, 5) for a, b in zip(k[:-1], k[1:])]))
+            for k in (knots(start.UKnot, start.NbUKnots()), knots(start.VKnot, start.NbVKnots()))]
+    at = lambda s: np.array([[(lambda p: (p.X(), p.Y(), p.Z()))(s.Value(float(a), float(b))) for b in grid[1]] for a in grid[0]])
+    was = at(start)
+    want = law(was.reshape(-1, 3)).reshape(was.shape)
+    along = np.linalg.norm(np.ptp(want - was, axis=0), axis=1).max() >= np.linalg.norm(np.ptp(want - was, axis=1), axis=1).max()
+    g = grid[0 if along else 1]                                      # the direction in which the movement changes: along the claw
+    start.IncreaseDegree(max(start.UDegree(), 3) if along else start.UDegree(), start.VDegree() if along else max(start.VDegree(), 3))
+    for _ in range(8):
+        now, p = start.Copy(), _poles(start)
+        q = law(p.reshape(-1, 3)).reshape(p.shape)
+        for i, j in np.argwhere(np.linalg.norm(q - p, axis=2) > 0):
+            now.SetPole(int(i) + 1, int(j) + 1, gp_Pnt(*map(float, q[i, j])))
+        off = np.linalg.norm(at(now) - want, axis=2)
+        bad = off.max(1 if along else 0) > BEND_TOL_MM
+        if not bad.any():
+            break
+        k = knots(start.UKnot, start.NbUKnots()) if along else knots(start.VKnot, start.NbVKnots())
+        for a, b in zip(k[:-1], k[1:]):
+            if bad[(g >= a) & (g <= b)].any():
+                (start.InsertUKnot if along else start.InsertVKnot)(0.5 * (a + b), 1, 1e-9)
+    return now, float(off.max())
+
+
+def bend(shape, law):
+    """The same solid in the shape law(points): law.level(points) > 0 tells which points move. Only the control points of the
+    surfaces are moved, so a claw made of one surface stays one surface, as easy to edit as before. An edge between two
+    surfaces may not lie where it bends: the two would part there."""
+    from OCP.BRep import BRep_Builder
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_Copy
+    from OCP.Geom import Geom_BSplineSurface
+    from OCP.TopAbs import TopAbs_VERTEX
+    from .brepread import _rescale
+    new, bb, off = BRepBuilderAPI_Copy(shape, True, False).Shape(), BRep_Builder(), 0.0
+    xyz = lambda p: np.array([p.X(), p.Y(), p.Z()])
+    done = set()
+    ex = TopExp_Explorer(new, TopAbs_FACE)
+    while ex.More():
+        face = TopoDS.Face(ex.Current().Oriented(TopAbs_FORWARD))      # so that the two sides of a seam keep their places below
+        ex.Next()
+        if law.level(shaded_mesh(face, 0.01, 0.2)[0]).max() <= 0:      # the face itself: its surface may reach far beyond it
+            continue
+        surf = BRep_Tool.Surface_s(face)
+        if not isinstance(surf, Geom_BSplineSurface):
+            raise ValueError("a surface without control points lies in the bend")
+        bent, miss = _bend_surface(surf, law)
+        off = max(off, miss)
+        surf.IncreaseDegree(bent.UDegree(), bent.VDegree())
+        for n, knot, put, have in ((bent.NbUKnots(), bent.UKnot, surf.InsertUKnot, {surf.UKnot(i + 1) for i in range(surf.NbUKnots())}),
+                                   (bent.NbVKnots(), bent.VKnot, surf.InsertVKnot, {surf.VKnot(i + 1) for i in range(surf.NbVKnots())})):
+            for k in [knot(i + 1) for i in range(n)]:
+                if min(abs(k - x) for x in have) > 1e-9:
+                    put(k, 1, 1e-9)
+        for i, row in enumerate(_poles(bent)):                         # the face keeps its surface object: its borders hang on that
+            for j, q in enumerate(row):
+                surf.SetPole(i + 1, j + 1, gp_Pnt(*map(float, q)))
+        ee = TopExp_Explorer(face, TopAbs_EDGE)
+        while ee.More():
+            e = TopoDS.Edge(ee.Current())
+            ee.Next()
+            if BRep_Tool.Degenerated_s(e) or any(e.IsSame(x) for x in done):
+                continue
+            c = BRepAdaptor_Curve(e)
+            t0, t1 = c.FirstParameter(), c.LastParameter()
+            if law.level(np.array([xyz(c.Value(float(t))) for t in np.linspace(t0, t1, 17)])).max() <= 1e-6:
+                continue
+            if not BRep_Tool.IsClosed_s(e, face):
+                raise ValueError("an edge between two surfaces lies in the bend")
+            g = [BRep_Tool.CurveOnSurface_s(TopoDS.Edge(e.Oriented(o)), face, 0.0, 0.0) for o in (TopAbs_FORWARD, TopAbs_REVERSED)]
+            q = np.array([[(lambda p: (p.X(), p.Y()))(h.Value(float(t))) for t in (t0, t1)] for h in g])      # the two sides of a closed surface
+            k = int(np.argmin(np.ptp(q[0], axis=0)))                                                            # the direction that stays the same: 0 = u
+            if np.ptp(q[:, :, k], axis=1).max() > 1e-6 or np.abs(q[0, :, 1 - k] - q[1, :, 1 - k]).max() > 1e-6:
+                raise ValueError("the seam of a surface runs askew")
+            a, b = q[0, :, 1 - k]
+            iso = bent.UIso(float(q[0, 0, 0])) if k == 0 else bent.VIso(float(q[0, 0, 1]))
+            iso.Segment(float(min(a, b)), float(max(a, b)))
+            if a > b:
+                iso.Reverse()
+            _rescale(iso, t0, t1)
+            bb.UpdateEdge(e, iso, 1e-6)
+            flat = [_line2(side, t0, t1) for side in q]
+            bb.UpdateEdge(e, flat[0], flat[1], face, 1e-6)
+            bb.Range(e, t0, t1)
+            done.add(e)
+    vx = TopExp_Explorer(new, TopAbs_VERTEX)
+    seen = []
+    while vx.More():
+        v = TopoDS.Vertex(vx.Current())
+        vx.Next()
+        if any(v.IsSame(x) for x in seen):
+            continue
+        seen.append(v)
+        p = xyz(BRep_Tool.Pnt_s(v))[None]
+        if law.level(p)[0] > 0:
+            bb.UpdateVertex(v, gp_Pnt(*map(float, law(p)[0])), max(BRep_Tool.Tolerance_s(v), 2e-6))
+    BRepTools.Clean_s(new)
+    if not is_good(new) or too_loose(new, shape):
+        raise ValueError("the bent solid is not clean")
+    return one_solid(new), off
+
+
+def _line2(ends, t0: float, t1: float):
+    """A straight line in the plane of a surface's parameters, running from t0 to t1."""
+    from OCP.Geom2d import Geom2d_BSplineCurve
+    from . import tessellate as ts
+    p, w = ts.TColgp_Array1OfPnt2d(1, 2), ts.TColStd_Array1OfReal(1, 2)
+    for i, q in enumerate(ends):
+        p.SetValue(i + 1, ts.gp_Pnt2d(float(q[0]), float(q[1])))
+        w.SetValue(i + 1, 1.0)
+    return Geom2d_BSplineCurve(p, w, ts._real1([float(t0), float(t1)]), ts._int1([2, 2]), 1)

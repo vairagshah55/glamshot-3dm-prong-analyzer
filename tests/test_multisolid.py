@@ -12,10 +12,10 @@ import rhino3dm
 import trimesh
 from fastapi.testclient import TestClient
 from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut
-from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox, BRepPrimAPI_MakeCylinder
+from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox, BRepPrimAPI_MakeCone, BRepPrimAPI_MakeCylinder
 from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt
 
-from app import brep3dm, brepread, jobs, multisolid, planner, solids
+from app import brep3dm, brepread, geometry_engine as ge, jobs, multisolid, planner, solids, trimmer
 from app.exporter import to_rhino_mesh
 from app.main import app
 from tests.test_pipeline import GIRDLE_R, make_gem
@@ -344,6 +344,15 @@ def test_whole_ring_stays_separate_solids(tmp_path):
     assert np.allclose(np.linalg.norm(n, axis=1), 1, atol=1e-3)     # real surface normals for the 3D view
 
 
+def test_names_given_to_parts_are_not_taken_for_stones_when_the_file_is_opened_again():
+    from app import parser
+    for n in set(multisolid.FILE_NAMES.values()) | set(multisolid.NAMES.values()):          # the second set is in files made before
+        size = (20.0, 20.0, 1.0) if n in ("Band", "Connector") else (2.0, 1.0, 1.0)         # the small one would pass for a prong by its shape
+        parts = [parser.Part(0, "a", "", "Gem 01", make_gem(32), "STATIC"), parser.Part(1, "b", f"{n} 3", "Metal 01", trimesh.creation.box(size), "STATIC")]
+        parser.classify(parts)
+        assert parts[0].kind == "GEM" and parts[1].kind == ("PRONG" if n == "Prong" else "STATIC"), n
+
+
 def test_parts_marked_keep_are_not_touched(tmp_path):
     from app import parser
     src, dst = ring_file(tmp_path / "in.3dm"), tmp_path / "out.3dm"
@@ -434,7 +443,62 @@ def test_web_api_from_upload_to_download(tmp_path, monkeypatch):
     v = c.get(f"/api/multi/view/{job}").json()
     i = next(str(p["i"]) for p in plan["parts"] if p["name"] == "prong0")
     assert v[i]["after"]["n"] and v[i]["before"]["v"] != v[i]["after"]["v"]
+    size = lambda t: len(base64.b64decode(t))                                    # directions: three 16-bit steps for each point, everywhere
+    drawn = [o for o in j["preview"]["objects"] if o.get("n")] + [v[i]["before"], v[i]["after"]]
+    assert len(drawn) > 2 and all(2 * size(o["n"]) == size(o["v"]) for o in drawn) and "decode(o.n, Int16Array)" in c.get("/multi").text
     r = c.get(f"/api/multi/download/{job}")
     assert r.status_code == 200 and rhino3dm.File3dm.FromByteArray(r.content).ArchiveVersion in (5, 50)
     assert c.get("/api/multi/status/nope").status_code == 404
     assert c.post("/api/multi/plan", files={"file": ("x.3dm", b"not a ring")}).status_code == 400
+
+
+# ------------------------------------------------------------------ long claws
+def _claw_and_stone():
+    """A pointed claw of one surface and a flat base, as a file holds it, standing beside a 8 mm stone."""
+    gem = make_gem(32)
+    gem.apply_scale(2.0)
+    f = ge.analyze_gem(gem)
+    z0 = float((f.center + f.normal * f.girdle_h)[2])
+    cone = BRepPrimAPI_MakeCone(gp_Ax2(gp_Pnt(2 * GIRDLE_R + 0.35, 0, z0 - 5), gp_Dir(0, 0, 1)), 0.9, 0.0, 8.0).Solid()
+    s, ok = brepread.to_solid(brep3dm.shape_to_breps(cone)[0])
+    assert ok
+    return s, gem, f, z0
+
+
+def test_a_claw_is_bent_by_its_control_points_and_stays_one_surface():
+    s, gem, f, z0 = _claw_and_stone()
+    high = 1.3
+    law, lean = trimmer.claw_law(solids.closed_mesh(s, 0.004, 0.1), f, gem, high)
+    bent, off = solids.bend(s, law)
+    assert off <= solids.BEND_TOL_MM and lean > 0.5
+    a, b = solids.closed_mesh(s, 0.004, 0.1), solids.closed_mesh(bent, 0.004, 0.1)
+    assert abs(b.vertices[:, 2].max() - z0 - high) < 1e-3                       # exactly as high as asked
+    tip = b.vertices[b.vertices[:, 2] > z0 + high - 0.01].mean(0)
+    assert tip[0] < 2 * GIRDLE_R - 0.2                                          # its point is over the stone
+    low = lambda m: m.vertices[m.vertices[:, 2] < z0 - high - 0.3]
+    assert np.allclose(low(a).min(0), low(b).min(0), atol=0.01) and np.allclose(low(a).max(0)[:2], low(b).max(0)[:2], atol=0.01)
+    r = brep3dm.shape_to_breps(bent)
+    assert len(r) == 1 and r[0].IsValid and r[0].IsSolid and len(r[0].Faces) == 2
+    assert abs(solids.closed_mesh(s, 0.004, 0.1).vertices[:, 2].max() - z0 - 3.0) < 1e-3      # the original is not touched
+
+
+def test_a_post_with_edges_in_the_bend_is_not_torn():
+    s, gem, f, z0 = _claw_and_stone()
+    law, _ = trimmer.claw_law(solids.closed_mesh(s, 0.004, 0.1), f, gem, 1.3)
+    post, ok = brepread.to_solid(brep3dm.shape_to_breps(box((8.0, -0.4, z0 - 5), (8.8, 0.4, z0 + 3)))[0])
+    assert ok
+    with pytest.raises(ValueError):
+        solids.bend(post, law)
+
+
+def test_claws_found_by_the_parser_get_the_bend_in_the_plan_of_work(tmp_path):
+    s, gem, f, z0 = _claw_and_stone()
+    from app.parser import Part
+    m = solids.closed_mesh(s, 0.01, 0.2)
+    parts = [Part(0, "stone", "", "Gem", gem, "GEM"), Part(1, "claw", "", "Metal", m, "PRONG", claw=True), Part(2, "post", "", "Metal", m, "PRONG")]
+    plan = {"parts": [{"i": i, "role": "prong", "stones": [0], "edge_mm": 0.12} for i in (1, 2)], "stones": {"Gem": {"height": 1.3}}}
+    info = multisolid._prepare("x.3dm", parts, 1.0, plan, str(tmp_path))
+    d = {t[2][1]["i"]: t[2][1] for t in multisolid._tasks(str(tmp_path), plan, parts, info)}
+    assert d[1]["claw"] == [0, 1.3] and "claw" not in d[2]
+    bent, how = multisolid._bend_claw(multisolid._Work(str(tmp_path)), s, *d[1]["claw"])
+    assert how == "bent" and bent is not s
