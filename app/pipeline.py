@@ -133,7 +133,7 @@ def process(input_path: str, output_path: str, prong_height_mm: float,
             clean_bores: bool | None = None, trim_retainers: bool | None = None,
             soften_edges: bool | None = None, smooth_metal: bool | None = None,
             smooth_sigma_mm: float = 0.078, drop_thin_strands: bool = False, smooth_voxel_mm: float | None = 0.036,
-            cut_seats: bool = False):
+            cut_seats: bool = False, multi_solid: bool = False):
     """extend: raise prong / bead tips that end below the requested height up to it.
     join_metal: write all metal as one fused mesh. lay_flat: turn the ring so it rests on Z = 0, finger axis up.
     drop_curves: leave construction curves out of the output.
@@ -471,22 +471,23 @@ def process(input_path: str, output_path: str, prong_height_mm: float,
         try:
             from . import nurbs
             only_mesh = sorted(mesh_extended)
-            do_bores = blend if clean_bores is None else bool(clean_bores)
-            do_retainers = blend if trim_retainers is None else bool(trim_retainers)
-            do_soften = blend if soften_edges is None else bool(soften_edges)
+            nb_blend = blend and not multi_solid             # multi_solid: every part stays its own closed solid
+            do_bores = nb_blend if clean_bores is None else bool(clean_bores)
+            do_retainers = nb_blend if trim_retainers is None else bool(trim_retainers)
+            do_soften = nb_blend if soften_edges is None else bool(soften_edges)
             log.info("[pipeline] 7/7 starting NURBS pipeline (blend=%s merge_all=%s bores=%s retainers=%s soften=%s step=%s)",
-                     blend, bool(blend), do_bores, do_retainers, do_soften, bool(nurbs_path))
+                     nb_blend, bool(nb_blend), do_bores, do_retainers, do_soften, bool(nurbs_path))
             report["nurbs"] = nurbs.export_step(model_nurbs, scale, parts, planes, tip_roundness, nurbs_path,
                                                 removed=set(removed), gem_xforms=gem_x, xform=xform, mesh_only=only_mesh,
                                                 input_path=input_path, extend_planes=ext_planes, bead_specs=bead_specs,
                                                 # blend merges ALL closed metal (prongs + collets + struts + shanks) with
                                                 # resilient fillet/chamfer joins, bore cleanup, retainer trim & rim softening
-                                                join=[p.index for p in metal] if blend else None,
-                                                blend=[p.index for p in metal if p.kind == "PRONG"] if blend else None,
+                                                join=[p.index for p in metal] if nb_blend else None,
+                                                blend=[p.index for p in metal if p.kind == "PRONG"] if nb_blend else None,
                                                 brep_path=nurbs3dm_path, finish=finish,
                                                 gem_frames=frames, clean_bores=do_bores,
                                                 trim_retainers=do_retainers, soften_edges=do_soften,
-                                                merge_all=bool(blend))
+                                                merge_all=bool(nb_blend))
             log.info("[pipeline] NURBS done in %.2fs | solids=%s open=%s joined=%s",
                      time.time() - t_stage, report["nurbs"].get("solids"), report["nurbs"].get("open"), report["nurbs"].get("joined"))
         except Exception as e:                   # the mesh result is still good: report, do not fail

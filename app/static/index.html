@@ -60,6 +60,8 @@ button:disabled{opacity:.5;cursor:default}
 #identify.on{background:#ff2d95;color:#fff}
 #pickInfo{flex-basis:100%;order:9;background:#fff;border-radius:8px;padding:8px 12px;font-size:13px;border-left:4px solid #ff2d95}
 #pickInfo .dim{color:#888}
+#checkInfo{flex-basis:100%;order:8;background:#fff;border-radius:8px;padding:8px 12px;font-size:13px;border-left:4px solid #0b5cad}
+#checkInfo .yes{color:#1a7f37;font-weight:700}#checkInfo .no,#pickInfo .no{color:#b42318;font-weight:700}#checkInfo .dim{color:#888}
 .opts{display:flex;flex-direction:column;gap:4px;margin:2px 0 8px}.opt{display:flex;align-items:center;gap:6px;font-weight:400;margin:0;text-transform:none;letter-spacing:0;font-size:13px}.opt input{width:auto;margin:0}
 .lg{border:1px solid #e3e3e3;border-radius:6px;padding:6px 8px;margin-bottom:4px}.lg b{display:block;font-size:13px;margin-bottom:4px}
 .lg .row{display:grid;grid-template-columns:1fr 1fr 1.3fr;gap:6px}.lg .row span{display:block;font-size:11px;color:#777;font-weight:400;text-transform:none;letter-spacing:0}
@@ -293,6 +295,7 @@ button:focus-visible{outline:2px solid var(--gold-500);outline-offset:2px}
 <label class="opt"><input type="checkbox" name="drop_curves" value="true"> Remove loose curves</label>
 <label class="opt"><input type="checkbox" name="drop_loose" value="true"> Remove loose pieces (not attached to the ring)</label>
 <label class="opt"><input type="checkbox" name="drop_thin_strands" value="true"> Remove ultra-thin strands / hair wires (&lt; 0.10 mm)</label>
+<label class="opt"><input type="checkbox" name="multi_solid" value="true" title="Adds a second NURBS file in which every prong, collet, shank and stone is its own closed solid polysurface, on its original layer. Nothing is fused, whatever Merge &amp; polish is set to."> Multi-solid NURBS polysurface file (every part a separate closed solid)</label>
 <label class="opt"><input type="checkbox" name="nurbs" value="true"> Also run legacy exact-CAD NURBS (slow, OpenCascade)</label>
 <div id="rmBox" class="opt" style="display:none"></div>
 <input type="hidden" name="remove" id="rmList">
@@ -330,6 +333,7 @@ button:focus-visible{outline:2px solid var(--gold-500);outline-offset:2px}
     <label><input type="checkbox" data-kind="PRONG" checked> Prongs</label>
     <label><input type="checkbox" data-kind="STATIC" checked> Other metal</label>
     <label class="hl"><input type="checkbox" id="hlTrim"> Highlight trimmed prongs</label>
+    <label class="hl" title="Draws every object of the file in its own colour, as separate objects look when selected one by one in Rhino. One colour across all the metal means it is one joined solid."><input type="checkbox" id="colAll"> Colour each object</label>
     <span class="hl"><button type="button" id="explode" disabled title="Pull every part apart so each one can be seen, all together in the same view">Separate parts</button>
       <input type="range" id="spread" min="0" max="100" value="60" disabled title="How far the parts are pulled apart" style="width:120px;vertical-align:middle"></span>
   </div>
@@ -354,6 +358,7 @@ button:focus-visible{outline:2px solid var(--gold-500);outline-offset:2px}
   </div>
   <div id="parts" hidden></div>
   <div id="stoneCols"></div>
+  <div id="checkInfo" hidden></div>
   <div id="pickInfo" hidden></div>
   <span id="stoneInfo">Load a file to navigate stones</span>
 </div>
@@ -441,6 +446,7 @@ function partMat(c){
 function matFor(it){
   if (LOOK === "dev" && !it.geo.attributes.dev) it.geo.setAttribute("dev", new THREE.BufferAttribute(new Float32Array(it.geo.attributes.position.count).fill(99), 1));
   if (PCOL.has(it.id) && (LOOK === "polished" || LOOK === "matte")) return partMat(PCOL.get(it.id));
+  if (COLALL && (LOOK === "polished" || LOOK === "matte")) return partMat(new THREE.Color().setHSL((((it.idx ?? it.id) + 1) * 0.61803398875) % 1, 0.68, 0.55).getHex());
   return mat(it.kind, it.color, it.layer);
 }
 function mat(kind, color, layer){
@@ -636,7 +642,25 @@ const TRIMMAT = new THREE.MeshStandardMaterial({color:0x19b6a4, emissive:0x0a6b6
 const SHOW = {GEM:true, PRONG:true, STATIC:true};
 let LOOK = "polished", EDGES = false, TRIS = false, TOOL = null, SRC = "mesh", JOB = null, MESH_ITEMS = null, M2N_ITEMS = null, M2N_TIMER = null, M2N_TICK = null, M2N_TITLE_TIMER = null, M2N_ABORT = null, M2N_GEN = 0, FILE_GEN = 0, SUBMIT_GEN = 0, SRC_GEN = 0, CMP_GEN = 0, NURBS_ITEMS = null, DEV_STATS = null;
 const M2N_TITLE0 = document.title;
-const HIDDEN = new Set(), PCOL = new Map(); let SOLO = null;
+const HIDDEN = new Set(), PCOL = new Map(); let SOLO = null, COLALL = false;
+// ---- file check: what Rhino would list (closed solid polysurfaces, open ones, meshes, blocks) ------------------------
+const CHECK = {orig: null, nurbs: null};
+function checkLine(label, c){
+  if (!c) return "";
+  const bits = [`${c.solids} closed solid NURBS object(s)`];
+  if (c.open) bits.push(`${c.open} open polysurface(s)`);
+  if (c.meshes) bits.push(`${c.meshes} mesh(es)`);
+  if (c.blocks) bits.push(`${c.blocks} of them block instance(s)`);
+  if (c.invalid) bits.push(`${c.invalid} invalid`);
+  return `<div><b>${label}:</b> ${c.objects} object(s): ${bits.join(", ")}. Metal: <b>${c.metal_solids}</b> separate closed solid(s)` +
+    (c.metal_other ? `, ${c.metal_other} not a closed NURBS solid` : "") + `; stones: ${c.gem_solids} of ${c.gems} closed solid. ` +
+    `Multi-solid NURBS polysurface file: <span class="${c.multi_solid ? "yes" : "no"}">${c.multi_solid ? "YES" : "NO"}</span>` +
+    (c.multi_solid ? "" : ` <span class="dim">(${c.metal_other ? "some metal is open or a mesh" : c.metal_solids === 1 ? "all metal is one joined solid" : "no closed metal solid"})</span>`) + `</div>`;
+}
+function showCheck(){
+  const h = checkLine(CHECK.orig && CHECK.orig.quick ? "Original file (quick check, 3D view still loading)" : "Original file", CHECK.orig) + checkLine("NURBS result", CHECK.nurbs);
+  $("checkInfo").hidden = !h; $("checkInfo").innerHTML = h;
+}
 const visibleFor = it => SHOW[it.kind] !== false && !HIDDEN.has(it.id) && (SOLO == null || it.id === SOLO);
 // ---- separate (exploded) view: every part is pulled apart from its stone, nothing is hidden --------------------------
 let EXPL = 0;                                  // current spread 0..1 (animated)
@@ -710,6 +734,7 @@ function pick(v, ev){
       ` <span class="dim">(closest ${ft.closest_after_mm.toFixed(2)} mm)</span>`;
   }
   box.innerHTML = `<b>${KIND_NAME[it.kind]||it.kind}</b>${state} — layer <b>${esc(it.layer||"—")}</b>, name <b>${esc(it.name||"(none)")}</b>, object #${it.idx ?? it.id} <span class="dim">(${side}${it.nurbs ? " · NURBS" : ""} view)</span>${hts}` +
+    (it.g ? `<br>Rhino object type: <b>${esc(it.g.t)}</b>` + (it.g.valid ? "" : ` <span class="no">(invalid object)</span>`) : (v === views.v2 && !it.nurbs ? `<br>Rhino object type: <b>mesh</b> <span class="dim">(this view shows the mesh result)</span>` : "")) +
     (it.kind !== "GEM" && !it.nurbs ? `<br><a href="#" id="rmPick">${REMOVE.has(it.id) ? "Keep this part" : "Remove this part from the result"}</a> <span class="dim">(applies on the next Trim)</span>` : "");
   const rm = $("rmPick");
   if (rm) rm.onclick = e => { e.preventDefault(); REMOVE.has(it.id) ? REMOVE.delete(it.id) : REMOVE.add(it.id); syncRemove();
@@ -731,6 +756,7 @@ $("bgTog").onclick = () => { const dark = !$("v1").classList.contains("dark");
   $("bgTog").textContent = dark ? "Light view" : "Dark view"; };
 document.querySelectorAll("#showBar input[data-kind]").forEach(cb => cb.onchange = () => { SHOW[cb.dataset.kind] = cb.checked; applyShow(); });
 $("hlTrim").onchange = () => highlight(picked);
+$("colAll").onchange = e => { COLALL = e.target.checked; highlight(picked); };
 $("explode").onclick = () => { const on = !$("explode").classList.contains("on");
   $("explode").classList.toggle("on", on); $("explode").textContent = on ? "Join parts" : "Separate parts";
   animateExplode(on ? $("spread").value/100 : 0); };
@@ -1010,6 +1036,10 @@ file.onchange = async () => {
   if (!file.files[0]) return;
   msg("Loading preview… the first time a large NURBS file is opened it is converted to meshes (about 30–60 s); the same file opens faster afterwards.");
   const fd = new FormData(); fd.append("file", file.files[0]);
+  CHECK.orig = CHECK.nurbs = null; showCheck();
+  { const fq = new FormData(); fq.append("file", file.files[0]);        // object types, long before the 3D view is ready
+    fetch("/api/check", {method:"POST", body:fq}).then(r => r.ok ? r.json() : null).then(c => {
+      if (c && fgen === FILE_GEN && !CHECK.orig) { CHECK.orig = c; showCheck(); } }).catch(() => {}); }
   startLoad("v1", "Uploading file…", file.files[0].name);
   try {
     const r = await post("/api/preview", fd, pct => {
@@ -1022,7 +1052,8 @@ file.onchange = async () => {
     setLoad("Building 3D view…", "");
     await new Promise(r => setTimeout(r, 30));
     if (fgen !== FILE_GEN) return;
-    for (const o of j.objects) ORIG.set(o.i, {id:o.i, name:o.name, layer:o.layer, kind:o.kind, color:o.color, geo:buildGeometry(o)});
+    for (const o of j.objects) ORIG.set(o.i, {id:o.i, name:o.name, layer:o.layer, kind:o.kind, color:o.color, g:o.g, geo:buildGeometry(o)});
+    CHECK.orig = j.check || CHECK.orig; CHECK.nurbs = null; showCheck();
     j.objects.length = 0;                      // free the base64 payload
     endLoad();
     show("v1", [...ORIG.values()], true);
@@ -1050,8 +1081,9 @@ $("f").onsubmit = async e => {
   const fgen = FILE_GEN;
   resetNurbs(false);
   setBusy(true, "Trimming…"); $("dl").style.display="none"; $("dlMeshNurbs").style.display="none"; $("dlMeshSubd").style.display="none"; $("dlStep").style.display="none"; $("dlNurbs").style.display="none";
-  const runOcct = !!$("f").nurbs.checked;
-  msg("Processing… creating smooth unified mesh" + (runOcct ? " (+ legacy OpenCascade NURBS, several minutes)." : "; Mesh → NURBS will launch automatically right after."));
+  const multiSolid = !!$("f").multi_solid.checked;
+  const runOcct = !!$("f").nurbs.checked || multiSolid;
+  msg("Processing… creating smooth unified mesh" + (multiSolid ? " (+ multi-solid NURBS polysurface file, several minutes)." : runOcct ? " (+ legacy OpenCascade NURBS, several minutes)." : "; Mesh → NURBS will launch automatically right after."));
   startLoad("v2", "Sending to server…", "");
   try {
     const r = await post("/api/process", new FormData($("f")), pct => {
@@ -1080,7 +1112,7 @@ $("f").onsubmit = async e => {
     syncCameras(views.v1, v2);
     if ($("hlTrim").checked) highlight(picked);
     if (j.report.nurbs && !j.report.nurbs.error) {
-      if (j.report.nurbs.brep3dm) { $("dlNurbs").href = "/api/download-nurbs/"+j.job; $("dlNurbs").style.display="block"; }
+      if (j.report.nurbs.brep3dm) { $("dlNurbs").href = "/api/download-nurbs/"+j.job; $("dlNurbs").textContent = j.report.nurbs.separate ? `Download multi-solid NURBS .3dm (${j.report.nurbs.brep3dm.solid} separate closed solids)` : "Download trimmed_nurbs.3dm (OCCT NURBS)"; $("dlNurbs").style.display="block"; }
     }
     const rep = j.report; RES_H = rep.heights || {};
     RES_FIT = {}; for (const d of rep.details) if (d.fit && d.index != null && !d.fit.error) RES_FIT[d.index] = d.fit;
@@ -1116,7 +1148,7 @@ $("f").onsubmit = async e => {
       + (nb.joined && nb.joined.error ? `, join failed (${nb.joined.error}); parts stay separate` : "")
       + (nb.failed.length ? `. ${nb.failed.length} part(s) kept with original surfaces (${nb.failed.map(i => "#"+i).join(", ")})` : "")
       + (nb.invalid && nb.invalid.length ? `. Check ${nb.invalid.length} solid(s) after import (#${nb.invalid.join(", #")})` : "")
-      + (nb.brep3dm ? `. .3dm: ${nb.brep3dm.objects} polysurface(s), ${nb.brep3dm.faces} faces` + (nb.brep3dm.invalid.length ? `, ${nb.brep3dm.invalid.length} flagged by Rhino's validity check` : "") + (nb.brep3dm.failed.length ? `, ${nb.brep3dm.failed.length} could not be converted` : "") : "")
+      + (nb.brep3dm ? `. .3dm: ${nb.brep3dm.objects} polysurface(s), ${nb.brep3dm.faces} faces` + (nb.brep3dm.solid != null ? `, ${nb.brep3dm.solid} closed solid(s)` : "") + (nb.brep3dm.open && nb.brep3dm.open.length ? `, ${nb.brep3dm.open.length} open (${nb.brep3dm.open.map(o => o.name || "#"+o.index).join(", ")})` : "") + (nb.brep3dm.invalid.length ? `, ${nb.brep3dm.invalid.length} flagged by Rhino's validity check` : "") + (nb.brep3dm.failed.length ? `, ${nb.brep3dm.failed.length} could not be converted` : "") : "")
       + (nb.mesh_only.length ? `. ${nb.mesh_only.length} part(s) were stretched in the mesh file only` : "") + ".\n";
     msg(`Trimmed ${rep.trimmed} prong(s); left ${rep.untouched} untouched:\n` + fit + extra +
         Object.entries(why).sort((a,b)=>b[1]-a[1]).map(([k,n])=>`• ${n} × ${nice[k]||k}`).join("\n"));
@@ -1332,7 +1364,7 @@ function renderParts(){
     <button type="button" id="pAll">Show all</button><button type="button" id="pCol">Colour each part</button><button type="button" id="pReset">Reset colours</button></div>` +
     rows.map(it => `<div class="prow" data-id="${it.id}"><input type="checkbox" class="pv" ${HIDDEN.has(it.id) ? "" : "checked"} title="show / hide">
       <input type="color" class="pc" value="${hex(PCOL.get(it.id) ?? (it.kind === "GEM" ? 0x9fd8ee : METALS[metal]))}" title="colour this part">
-      <span class="pn" title="click to highlight">${esc(KIND_NAME[it.kind] || it.kind)} · ${esc(it.layer || "—")} · ${esc(it.name || "(no name)")} <span class="dim">#${it.idx ?? it.id}</span></span>
+      <span class="pn" title="click to highlight">${esc(KIND_NAME[it.kind] || it.kind)} · ${esc(it.layer || "—")} · ${esc(it.name || "(no name)")}${it.g ? " \u00b7 " + esc(it.g.t) : ""} <span class="dim">#${it.idx ?? it.id}</span></span>
       <button type="button" class="ps">${SOLO === it.id ? "show all" : "only"}</button></div>`).join("");
   $("pfilter").oninput = renderParts;
   $("pAll").onclick = () => { HIDDEN.clear(); SOLO = null; applyShow(); renderParts(); };
@@ -1474,7 +1506,8 @@ async function setSource(s){
       const r = await fetch("/api/preview-nurbs/" + reqJob), j = await r.json();
       if (JOB !== reqJob || SRC_GEN !== sgen) return;
       if (!r.ok) throw new Error(j.detail || r.status);
-      NURBS_ITEMS = j.objects.map(o => ({id:100000 + o.i, idx:o.i, nurbs:true, name:o.name, layer:o.layer, kind:o.kind, color:o.color, geo:buildGeometry(o)}));
+      NURBS_ITEMS = j.objects.map(o => ({id:100000 + o.i, idx:o.i, nurbs:true, name:o.name, layer:o.layer, kind:o.kind, color:o.color, g:o.g, geo:buildGeometry(o)}));
+      CHECK.nurbs = j.check || null; showCheck();
     } catch (e) { if (JOB === reqJob && SRC_GEN === sgen) { endLoad(); msg("Could not load the NURBS result: " + e.message); } return; }
     endLoad();
   }
