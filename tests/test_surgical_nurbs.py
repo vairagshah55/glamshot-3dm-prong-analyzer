@@ -155,6 +155,7 @@ def test_process_3dm_supports_nurbs_flag(tmp_path):
     f = rhino3dm.File3dm.Read(str(out))
     breps = [o.Geometry for o in f.Objects if isinstance(o.Geometry, rhino3dm.Brep)]
     assert len(breps) == 4 and all(b.IsValid and b.IsSolid for b in breps)
+    assert all(o.Attributes.WireDensity == -1 for o in f.Objects if isinstance(o.Geometry, rhino3dm.Brep))   # kept by the Rhino 5 re-save
 
 
 def test_surface_polish_merges_removes_bore_overshoot_and_smooths():

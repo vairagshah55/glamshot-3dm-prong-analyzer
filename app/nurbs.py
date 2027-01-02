@@ -1125,6 +1125,10 @@ def _write_3dm(model, final, path) -> dict:
                     setattr(at, name, val)
                 except Exception:
                     pass
+            try:
+                at.WireDensity = -1                                # no isocurve wires in Rhino: only real edges are drawn
+            except Exception:
+                pass
             nf.Objects.AddBrep(b, at)
             res["objects"] += 1
             res["faces"] += len(b.Faces)
