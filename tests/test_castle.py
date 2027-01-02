@@ -131,6 +131,24 @@ def test_band_behind_the_last_stone_is_not_domed():
     assert abs(_top(out, 1.1, 0.0) - top) < 0.02 and abs(_top(out, 3.0, 0.0) - top) < 0.02      # level, no lump
 
 
+def _end_wall(fr, top, length=1.62):
+    """The block a row of stones ends in: as wide as the band, cut out round the last stone, ending just behind it."""
+    block = m3d.Manifold.cube([length, 1.75, 1.0 + top]).translate([0.0, -0.875, -1.0])
+    return trimmer._from_manifold(block - m3d.Manifold.cylinder(3.0, 0.8, 0.8, 64).translate([0.0, 0.0, -1.5]))
+
+
+def test_wall_behind_an_enlarged_last_stone_is_not_domed():
+    """On a stone made larger the wall lies almost wholly inside the stone's own area; it is still the band, and a
+    dome on it shows as a horseshoe-shaped lump round the stone (DR100180SB, stones + 6 %, 2027-01-02)."""
+    for r in (0.83, 0.88, 0.95):                                        # the size in the file, + 6 %, + 14 %
+        _, fr = _stone(r=r)
+        top = 0.68 * (fr.table_h - fr.girdle_h)
+        wall = _end_wall(fr, top)
+        out, st = sp.unify_and_smooth([wall], [fr], static_meshes=[wall], **KW)
+        assert st["castle_prongs_domed"] == 0, (r, st)
+        assert abs(_top(out, 1.3, 0.0) - top) < 0.02, (r, _top(out, 1.3, 0.0), top)      # level behind the stone, no lump
+
+
 def test_metal_growing_out_of_a_wall_keeps_its_stem():
     _, fr = _stone()
     body = _posts(top=0.25)

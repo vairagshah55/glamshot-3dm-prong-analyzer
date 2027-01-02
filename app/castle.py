@@ -13,6 +13,8 @@ CROWN_SHARE = 1.10       # finished height of these prongs as a share of the cro
 MAX_RAISE_MM = 0.18      # never build a tip more than this above the metal in the file
 STEP_MM = 0.014          # size of one dome layer along the curve; the smoothing that follows removes the steps
 MAX_HALF_WIDTH_MM = 0.30 # wider metal keeps a level middle and only rounds over its rim
+WALL_OUTSIDE = 0.05      # share of a piece lying beyond the stones' own area from which it is the band, not a prong
+WALL_SPAN_DEG = 100.0    # a piece that wraps this far round its stone is a wall behind it (prongs: 50 to 60 degrees)
 _ROUND = m3d.JoinType.Round
 
 
@@ -33,6 +35,23 @@ def _half_width(cs) -> float:
         else:
             lo = mid
     return lo
+
+
+def _span_deg(cs) -> float:
+    """How far round the stone (its centre is the origin) an outline reaches, in degrees."""
+    pts = [np.asarray(p, float) for p in cs.to_polygons()]
+    if not pts:
+        return 0.0
+    a = np.sort(np.degrees(np.arctan2(*np.vstack(pts).T[::-1])))
+    return 360.0 - float(np.diff(np.r_[a, a[0] + 360.0]).max())
+
+
+def _is_wall(comp, around) -> bool:
+    """True for metal that runs on into the band (the wall behind the last stone of a row). Both tests are needed: the
+    stones' own area grows with the stone, so on an enlarged stone such a wall lies almost wholly inside it (0.22 of
+    it outside at the size in the file, 0.19 on a stone 6 % larger; a prong has none), while its reach round the stone
+    stays the same."""
+    return (comp - around).area() > WALL_OUTSIDE * comp.area() or _span_deg(comp) > WALL_SPAN_DEG
 
 
 def _own_side(zone, frames, to_local):
@@ -81,7 +100,7 @@ def dome_tools(static: m3d.Manifold, zones: list[dict], frames: list, sigma_mm: 
             area = own.area()
             if area < 0.01 or (own ^ above).area() > 0.3 * area:              # a sliver, or a wall that carries on upwards
                 continue
-            if (comp - around).area() > 0.2 * comp.area():
+            if _is_wall(comp, around):
                 if z["cur_top"] > z["apex"] + 0.02:
                     rim = own - m3d.CrossSection.circle(0.76 * float(z["radius"]), 64) - tall
                     if not rim.is_empty():
