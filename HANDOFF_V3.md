@@ -1,4 +1,4 @@
-# GlamShot ring finisher: handoff V3 (2026-12-30, updated 2027-01-01)
+# GlamShot ring finisher: handoff V3 (2026-12-30, updated 2027-01-02)
 
 For the next Claude Code session. Read this file first, starting with Section 0. Older files:
 
@@ -56,7 +56,9 @@ Measured with `.cache/handoff/ring2/w/` against the designer's hand-finished rin
 Claws of `AJLRG-212`: top 0.701 mm above the girdle (designer 0.702), tip 3.738 mm from the stone's axis (designer 3.727).
 The one-solid file of the first ring has the same 211 faces and 793 edges as the approved version 5: the new claw code does not touch it.
 Editing test on `AJLRG-212` one-solid (18 cuts, holes, balls in a second CAD program): 15 right at the first try. Failed: ball cuts at (-6.96, -4.39, 5.11) and (7.54, 3.43, 5.72), both right after moving the ball by 0.03 mm, and an added ball at (-3.78, 7.32, 2.84), which after moving gives a valid solid with 0.14 mm3 too little. Cuts in half are judged with 0.1 mm3 tolerance, because the volume of this heavier ring (488 mm3) is only measured to about 0.02%.
-Tests: 182 passed on `version2.0-multisolid` (final code, in four groups at the same time, about 8 minutes). `tests/test_mesh_to_nurbs.py` has a 4 minute limit of its own for the slow SubD step: run it alone, it failed once while the computer was busy with other tests. On `version1.0` only the tests of the changed parts were run after the last fixes.
+Tests: 182 passed on `version2.0-multisolid` (final code, in four groups at the same time, about 8 minutes). `tests/test_mesh_to_nurbs.py` has a 4 minute limit of its own for the slow SubD step: run it alone, it failed once while the computer was busy with other tests. All 152 tests passed on `version1.0` too (2027-01-02, before it went to GitHub).
+
+The user's own run of `AJLRG-212` on page `/` with both results took 37 minutes on the same laptop, the first 10 of them on battery.
 
 Files for the designer, all Rhino 5, in `.cache/final/`: `DR100180SB_one_solid_rhino5.3dm`, `DR100180SB_multi_solid_rhino5.3dm`, `AJLRG-212_one_solid_rhino5.3dm`, `AJLRG-212_multi_solid_rhino5.3dm`.
 
@@ -66,6 +68,8 @@ Files for the designer, all Rhino 5, in `.cache/final/`: `DR100180SB_one_solid_r
 2. Stones that are not round get no seat in the multi-solid route (the claws of `AJLRG-212` reach slightly into the cushion stone).
 3. Use `nurbs._resew` in the multi-solid route for parts that arrive with small gaps (now they stay as they are).
 4. More rings in other styles. See also Section 9, items 3, 4, 8, 9 and 10.
+5. **The names on page `/` do not say which file is which.** The tab "Mesh → NURBS" and the button "Download trimmed_mesh_to_nurbs.3dm" are always the single solid. The multi-solid result is behind the tab "NURBS (OCCT)" and the gold button "Download multi-solid NURBS .3dm". On 2027-01-02 the user ticked multi-solid, opened the first one and took it for a fault. Proposed, not done: call them "Single solid" and "Multi-solid", and show the multi-solid result first when its box is ticked. The times on the page are too short as well: "usually 2–4 min" for a step that took 13 minutes in that run, and "A few seconds" for opening the multi-solid tab, which takes 1 to 2 minutes the first time.
+6. A very small test piece (a bar with one stone and 4 prongs, 229 mm2 of metal) could not be laid out in large surfaces (35 regions left after 16 rounds), so the program fell back to the older method: still one closed, valid solid, but of 235 smaller surfaces. The multi-solid route did it without trouble. Real rings need 4 to 6 rounds. Ear studs and other small pieces could be affected; not tested.
 
 **Reports for the boss:** `reports/` (two PDF files and the same as web pages).
 
@@ -173,14 +177,22 @@ Neighbouring faces also meet more smoothly: 90% of the seam points within 1.2 de
 
 ---
 
-## 3. Git state on 2026-12-30 (now see Section 0)
+## 3. Git state on 2027-01-02
 
-| Branch | State | What it is |
+All branches are on GitHub. `version2.0-multisolid` contains every other branch completely.
+
+| Branch | Last change | What is in it |
 |---|---|---|
-| `version1.0` | pushed on 2026-12-30: `50c4072`, then the fixes of Section 2 as one commit on top of it | One blended solid. The main route. Checked out now. |
-| `version2.0-multisolid` | `358647b`, pushed, complete | Every part its own solid. Made from `fc6dffd`, so it does not have the later work of `version1.0` (nor the fixes of Section 2), nor this file (`git show version1.0:HANDOFF_V3.md` shows it from there). |
-| `main` | `f5c9d18` on GitHub | Old. |
-| `handoff/context-and-images`, `test-improve` | old | Not needed. |
+| `main` | `f5c9d18`, 2026-12-23 | The first program: cuts prongs, writes NURBS and STEP, page with preview. Nothing newer was brought into it. |
+| `handoff/context-and-images` | `96f50d8`, 2026-12-23 | `main`, plus notes and pictures from the first laptop, plus the first repair of the NURBS route. Not needed any more. |
+| `test-improve` | `e1551d8`, 2026-12-24 | The one above, plus versions 1.0 to 1.0.2 (the whole ring smoothed, "Mesh → NURBS"), finer smoothing in tiles, prongs protected beside small stones. Not needed any more. |
+| `new-ring-fix` | `f4f9dea`, 2027-01-01 | `version1.0` as it was on 2026-12-30, plus long curved claws, the tick box for separate solids (prongs cut only) and the file check. |
+| `version1.0` | `82e82c0`, 2027-01-01 | The one-solid route: everything of `new-ring-fix`, plus the fixes of Section 0.2 that concern it. No page `/multi`; its tick box writes the simple version (prongs cut only). |
+| `version2.0-multisolid` | newest | **The complete program. Use this one.** |
+
+**How they were merged (2027-01-01).** Five merges. Git reported conflicts in one of them (`b8d5690`), in two files: `app/main.py` (one import line, both sides kept) and `HANDOFF_V2.md` (the sections of both routes kept). Git could not notice two other problems: after the merge page `/multi` drew nothing, and there were two different multi-solid results in one program. Both are solved (Section 0.2, rows 4 and 9).
+
+### History: 2026-12-30
 
 **In commit `50c4072`** (exact original surfaces, true shading, this handoff):
 changed: `HANDOFF_V2.md`, `app/exporter.py`, `app/main.py`, `app/mesh_to_nurbs.py`, `app/parser.py`, `app/pipeline.py`, `app/preview.py`, `app/static/index.html`, `app/surface_fit.py`, `app/surface_polish.py`, `app/tessellate.py`
@@ -193,8 +205,6 @@ changed: `app/analysis.py`, `app/castle.py`, `app/geometry_engine.py`, `app/mesh
 new: `app/part_ends.py`, `tests/test_part_ends.py`, `tests/test_prong_tips.py`
 
 All 137 tests passed (run in groups). One old test was changed on purpose: `test_mixed_stone_rec_layer_heights...` in `tests/test_surgical_nurbs.py` demanded that small prongs end *under* the table, which is what the user asked to change.
-
-**Combining the branches:** a trial merge (nothing was changed) gives conflicts in only two files, `HANDOFF_V2.md` and `app/main.py` (one import line and the lines beside it). `app/static/index.html` merges by itself. The new pieces are separate files and separate pages, so one branch with both routes is realistic.
 
 **Which route for what**
 
