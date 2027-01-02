@@ -415,6 +415,7 @@ def test_nurbs_3dm_has_real_polysurfaces(tmp_path):
     for o in breps:
         b = o.Geometry
         assert b.IsValid and b.IsSolid and len(b.Faces) >= 3          # side, flat or domed top, bottom cap
+        assert o.Attributes.WireDensity == -1                           # no isocurve wires when opened in Rhino
         assert b.GetBoundingBox().Max.Z == pytest.approx(HEIGHT, abs=0.01)
 
 
