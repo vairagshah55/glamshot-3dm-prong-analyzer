@@ -675,6 +675,7 @@ def write(src: str, dst: str, shapes: dict, scale: float, names: dict | None = N
     if len(model.Objects) != n0 - len(gone):
         raise IOError("could not replace the original objects")
     for b, at, _ in new:
+        at.WireDensity = -1                                    # no isocurve wires in Rhino: only real edges are drawn
         model.Objects.AddBrep(b, at)
     T = None if turn is None else np.asarray(turn, float)
     if T is None and lay_flat and points is not None:
@@ -685,6 +686,11 @@ def write(src: str, dst: str, shapes: dict, scale: float, names: dict | None = N
             ob = model.Objects[k]
             if not ob.Attributes.IsInstanceDefinitionObject and not ob.Geometry.Transform(t):
                 raise IOError("could not turn the model")
+    for k in range(len(model.Objects)):                        # the untouched parts too, so the whole file looks alike
+        try:
+            model.Objects[k].Attributes.WireDensity = -1
+        except Exception:
+            pass
     if not model.Write(dst + ".part", 7):
         raise IOError("failed to write .3dm")
     os.replace(dst + ".part", dst)
